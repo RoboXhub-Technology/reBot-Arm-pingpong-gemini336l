@@ -7,6 +7,8 @@
 
 在 Seeed reBot Arm B601-RS 上做的三个乒乓球小任务：板球平衡、颠球、对打（还在调）。硬件只多了一个 3D 打印球拍和一台 RealSense D435i，策略在 Isaac Lab 里训练。
 
+**只有一台 Orbbec Gemini 336L，想复现颠球？** 请按 [Jetson 单机双目红外适配指南](docs/gemini_336l.md)安装、认球和标定。此路径已做离线测试，待实机验收。
+
 <p align="center">
   <picture><img src="docs/images/banner.png" alt="reBot Ping-Pong" width="100%"/></picture>
 </p>

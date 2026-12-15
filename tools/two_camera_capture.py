@@ -40,7 +40,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import pyrealsense2 as rs
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOX = {"orange": (-12, 18, 100, 80), "cyan": (78, 108, 70, 45)}  # h_lo, h_hi, s_min, v_min (OpenCV H 0-180)
@@ -73,7 +72,7 @@ class BallFinder:
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
-    def candidates(self, m):
+    def candidates(self, m, *, ellipse_center=False):
         if self.r_ref:
             rs_lo, rs_hi, r_hi = 0.5 * self.r_ref, 1.7 * self.r_ref, 3.0 * self.r_ref  # a falling ball is smeared
         else:
@@ -85,11 +84,16 @@ class BallFinder:
             if area < a_min or len(c) < 5:
                 continue
             (u, v), r = cv2.minEnclosingCircle(c)
-            (_, _), (a1, a2), _ = cv2.fitEllipse(c)
+            (ue, ve), (a1, a2), _ = cv2.fitEllipse(c)
             r_s = 0.5 * min(a1, a2)
             fill = area / max(1.0, np.pi * r * r)
             if not (rs_lo <= r_s <= rs_hi and r <= r_hi and fill >= 0.4):
                 continue
+            if ellipse_center:
+                # Average over the contour. A single edge pixel changes stereo depth by centimetres.
+                if np.hypot(ue - u, ve - v) > 0.35 * r_s:
+                    continue
+                u, v = ue, ve
             size_err = abs(np.log(r_s / self.r_ref)) if self.r_ref else 0.0
             out.append({"u": float(u), "v": float(v), "r": float(r), "rs": float(r_s), "fill": float(fill),
                         "elong": float(max(a1, a2) / max(1.0, min(a1, a2))), "score": float(fill * np.exp(-size_err))})
@@ -278,6 +282,8 @@ def gravity_up(mode: str, seconds: float = 0.7):
     """Unit 'up' vector in the frame of the D435i camera used (colour, or left infrared), OpenCV axes (x right,
     y down, z forward), from the accelerometer, and |a|. (None, 0) if it cannot be read."""
     try:
+        import pyrealsense2 as rs
+
         pipe, cfg = rs.pipeline(), rs.config()
         cfg.enable_stream(rs.stream.accel)
         if mode == "color":
@@ -309,6 +315,8 @@ class Cams:
     USB camera (1280x720 MJPG @ 30). grab() -> (exposure time s, left/colour image, right image or None)."""
 
     def __init__(self, mode: str, exposure: int, gain: int, top_device):
+        import pyrealsense2 as rs
+
         self.mode = mode
         self.pipe, cfg = rs.pipeline(), rs.config()
         if mode == "color":
@@ -338,6 +346,7 @@ class Cams:
         # against the curtain ~47, noise ~0.5 (dim LEDs: --exposure 2000 --gain 96). NOT automatic: the scene is dark on average, an auto exposure aiming at the mean
         # brightness raises the gain until the bright ball saturates (at 3 ms / gain 248 it was lost).
         self.gain = gain if gain > 0 else (128 if mode == "color" else 80)
+        self.rs = rs
         self.sensor.set_option(rs.option.gain, self.gain)
         self.exposure = exposure if exposure > 0 else (60 if mode == "color" else 1000)
         self.sensor.set_option(rs.option.exposure, self.exposure)
@@ -386,12 +395,12 @@ class Cams:
             want = self.exposure * target / max(b, 1.0)
             if want > 1.2 * hi and self.gain < self.gain_max:
                 self.gain = int(min(self.gain_max, 1.6 * self.gain))
-                self.sensor.set_option(rs.option.gain, self.gain)
+                self.sensor.set_option(self.rs.option.gain, self.gain)
             new = int(np.clip(want, lo, hi))
             if abs(new - self.exposure) < max(3, 0.05 * self.exposure) and want <= 1.2 * hi:
                 break
             self.exposure = new
-            self.sensor.set_option(rs.option.exposure, self.exposure)
+            self.sensor.set_option(self.rs.option.exposure, self.exposure)
 
     def snapshot(self):
         """Median of fresh frames of each camera (old queued frames dropped first): (left, right or None, top)."""

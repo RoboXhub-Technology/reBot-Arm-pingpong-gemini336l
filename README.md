@@ -7,6 +7,8 @@
 
 Ball balancing, bouncing and (work in progress) a lob rally on a Seeed reBot Arm B601-RS, with a 3D-printed paddle, one RealSense D435i and policies trained in Isaac Lab.
 
+For **bounce with one Orbbec Gemini 336L**, see the [Jetson setup and calibration guide (Chinese)](docs/gemini_336l.md). This alternative camera path has been tested offline. Hardware validation is pending.
+
 <p align="center">
   <picture><img src="docs/images/banner.png" alt="reBot Ping-Pong" width="100%"/></picture>
 </p>

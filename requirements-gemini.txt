@@ -1,0 +1,5 @@
+# Camera-side environment for Jetson ARM64 / Ubuntu / Python 3.10.
+# The SDK requires NumPy < 2 on Python 3.10. Keep one cv2 distribution.
+numpy==1.26.4
+opencv-python==4.11.0.86
+pyorbbecsdk2==2.1.3

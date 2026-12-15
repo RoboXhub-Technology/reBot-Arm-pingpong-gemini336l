@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Live ball position for the bounce controller: D435i infrared stereo 90 fps -> the ball in the ROBOT BASE frame
-(extrinsic calibration logs/calib/cams_to_base.json) -> UDP to real/deploy_bounce.py --cams calib.
+"""Live ball position for the bounce controller: D435i or Gemini 336L infrared stereo -> ROBOT BASE frame
+(D435i: logs/calib/cams_to_base.json, Gemini: logs/gemini/calibration.json) -> UDP to real/deploy_bounce.py --cams calib.
 
     python tools/ball_stream.py            # live, sends to 127.0.0.1:9870
     python tools/ball_stream.py --show     # + a window (left infrared, candidates)
+    python tools/ball_stream.py --camera gemini --no-udp --show  # Gemini setup: docs/gemini_336l.md
     python tools/ball_stream.py --replay logs/camera/two_cam/20261206_213724
                                                                           # offline check on a recording
 
@@ -13,8 +14,8 @@ The rule is the same as in the drop recordings (tools/two_camera_capture.py + to
   2. every left x right candidate pair on the same image row -> 3D point (disparity) -> robot base frame
   3. exactly ONE such point inside the work volume above the paddle (+-20 cm around it, -5 ... +70 cm above the
      face) = the ball -> sent; none or several -> nothing is sent for that frame (never a guess)
-The grey-level window and the ball's size come from the newest infrared recording (its step 2: ball resting on the
-paddle), or --box. The empty scene is taken at start, and again whenever real/deploy_bounce.py asks for it
+On D435i the grey-level window and ball size come from the newest recording or --box. Gemini uses tools/gemini.py
+learn. The empty scene is taken at start, and again whenever real/deploy_bounce.py asks for it
 ({"cmd": "learn_empty"} on UDP 9871, sent while the arm holds the home pose with an empty paddle).
 
 Message (JSON, one per frame with a ball): {"t": exposure time (s, host clock), "ball_base": [x, y, z] (m),
@@ -24,6 +25,8 @@ Message (JSON, one per frame with a ball): {"t": exposure time (s, host clock), 
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from contextlib import ExitStack, closing
 import json
 import socket
 import sys
@@ -35,12 +38,15 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "source"))
 sys.path.insert(0, str(ROOT / "tools"))
 from drop_analysis import COLUMN_HALF, COLUMN_Z, column, in_column  # noqa: E402  (same work volume)
 
 # lob rally (real/deploy_return.py): the corridor from the player to the paddle, robot base frame (m)
 RETURN_BOX = ((0.25, 1.15), (-0.45, 0.65), (0.05, 1.30))  # player at 1.0-1.4 m: their hand / racket stays out
 from two_camera_capture import GrayFinder, changed  # noqa: E402  (same ball rule)
+from rebot_lab.perception.orbbec import Gemini, add_camera_args, match, stereo  # noqa: E402
+import gemini_calibration as gc  # noqa: E402
 
 CAL = ROOT / "logs" / "calib" / "cams_to_base.json"
 DEPLOY = ("127.0.0.1", 9870)
@@ -67,14 +73,16 @@ class IrBallLocator:
     """Candidates in both infrared images -> base-frame points inside the work volume."""
 
     def __init__(self, cal: dict, box: dict, fx: float, fy: float, cx: float, cy: float, B: float, shape=(480, 848),
-                 volume: str = "bounce"):
-        ir = cal["d435"]["ir1"]
+                 volume: str = "bounce", right_box=None, camera=None):
+        self.camera = camera
+        ir = cal if camera else cal["d435"]["ir1"]
         self.R_cal, self.t_cal = np.array(ir["R_cam_from_base"]), np.array(ir["t_cam_from_base"])
         self.fx, self.fy, self.cx, self.cy, self.B = fx, fy, cx, cy, B
         self.shape = shape
         self.fin = GrayFinder(box["g_lo"], box["g_hi"], r_ref=box.get("r_ref"))
+        self.fin_right = GrayFinder(**right_box) if right_box else self.fin
         self.margin = 2.5 * (box.get("r_ref") or 20.0)
-        self.c0 = column(cal)
+        self.c0 = np.asarray(cal["home_m"]) if camera else column(cal)
         self.volume = volume  # "bounce": +-20 cm around the paddle; "return": RETURN_BOX
         self.empty_L = self.empty_R = None
         self.set_pose(self.R_cal, self.t_cal)
@@ -122,20 +130,29 @@ class IrBallLocator:
     def set_empty(self, L, R):
         self.empty_L, self.empty_R = L.copy(), R.copy()
 
-    def _cands(self, img, empty, roi):
+    def _cands(self, img, empty, roi, finder):
         x0, y0, x1, y1 = roi
         crop = img[y0:y1, x0:x1]
-        m = self.fin.mask(crop)
+        if not crop.size:
+            return []
+        m = finder.mask(crop)
         if empty is not None:
             m &= changed(crop, empty[y0:y1, x0:x1])
-        return [(c["u"] + x0, c["v"] + y0, c["rs"]) for c in self.fin.candidates(m)]
+        return [(c["u"] + x0, c["v"] + y0, c["rs"])
+                for c in finder.candidates(m, ellipse_center=self.camera is not None)]
 
     def locate(self, L, R):
         """-> (list of (p_base, uL, vL, rs) inside the work volume, n_left, n_right)."""
         Rc, tc, _, roiL, roiR = self.pose
-        cl = self._cands(L, self.empty_L, roiL)
-        cr = self._cands(R, self.empty_R, roiR) if cl else []
+        cl = self._cands(L, self.empty_L, roiL, self.fin)
+        cr = self._cands(R, self.empty_R, roiR, self.fin_right) if cl else []
         pts = []
+        if self.camera:
+            for pc, u, v, rs in match(self.camera, cl, cr):
+                pb = Rc.T @ (pc - tc)
+                if self.inside(pb):
+                    pts.append((pb, u, v, rs))
+            return pts, len(cl), len(cr)
         for uL, vL, rs in cl:
             for uR, vR, _ in cr:
                 disp = uL - uR
@@ -151,6 +168,45 @@ class IrBallLocator:
         ray = p - self.pose[2]
         return {"t": float(t), "ball_base": [round(float(x), 5) for x in p],
                 "ray": [round(float(x), 4) for x in ray / np.linalg.norm(ray)], "n": int(n)}
+
+
+def gemini_locator(cal, appearance, profile, live=True):
+    gc.validate(cal, appearance, profile, live)
+    gc.check_view(cal)
+    k = stereo(profile)
+    left, right = appearance["boxes"]
+    return IrBallLocator(cal, left, k.fx, k.fy, k.cx, k.cy, k.baseline, (k.height, k.width),
+                         right_box=right, camera=k)
+
+
+def replay_gemini(d):
+    data = gc.read(d / "record.json")
+    loc = gemini_locator(data["calibration"], data["appearance"], data["profile"], live=False)
+    empty = np.load(d / "empty.npy", allow_pickle=False)
+    if empty.shape != (2, *loc.shape) or empty.dtype != np.uint8:
+        raise ValueError("Invalid empty frames")
+    loc.set_empty(*empty)
+    frames = data["frames"]
+    raw = d / "pairs.y8"
+    count = 2 * loc.shape[0] * loc.shape[1]
+    if not frames or raw.stat().st_size != count * len(frames):
+        raise ValueError("Empty or truncated Gemini recording")
+    hits = ambiguous = 0
+    ms = []
+    with raw.open("rb") as stream, (d / "track.jsonl").open("w", encoding="utf-8") as output:
+        for t, n, _, _ in frames:
+            pair = np.frombuffer(stream.read(count), np.uint8).reshape(2, *loc.shape)
+            start = time.perf_counter()
+            pts, _, _ = loc.locate(*pair)
+            ms.append(1000 * (time.perf_counter() - start))
+            if len(pts) == 1:
+                hits += 1
+                print(json.dumps(loc.message(t, pts[0][0], n)), file=output)
+            elif pts:
+                ambiguous += 1
+    print(f"{len(frames)} 帧，唯一球 {hits}，多个候选 {ambiguous}，处理 p95 {np.percentile(ms, 95):.1f} ms，"
+          f"轨迹 {d / 'track.jsonl'}，未发送 UDP")
+    return hits, ambiguous
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -229,14 +285,40 @@ class IrPair:
 
 
 def live(a, cal: dict, box: dict) -> None:
-    cam = IrPair(a.exposure, a.gain)
-    K = cam.K
-    loc = IrBallLocator(cal, box, K.fx, K.fy, K.ppx, K.ppy, cam.B, volume=a.volume)
-    out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    with ExitStack() as stack:
+        if a.camera == "gemini":
+            if a.gain is None:
+                a.gain = box["profile"]["gain"]
+            cam = stack.enter_context(closing(Gemini(a)))
+            loc = gemini_locator(cal, box, cam.profile)
+            Kir = cam.matrix
+        else:
+            cam = stack.enter_context(closing(IrPair(a.exposure, 80 if a.gain is None else a.gain)))
+            K = cam.K
+            loc = IrBallLocator(cal, box, K.fx, K.fy, K.ppx, K.ppy, cam.B, volume=a.volume)
+            Kir = np.array([[K.fx, 0, K.ppx], [0, K.fy, K.ppy], [0, 0, 1.0]])
+        out = None
+        if not a.no_udp:
+            out = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            out.bind(("127.0.0.1", CMD_PORT))
+            out.setblocking(False)
+        stop = threading.Event()
+        stack.callback(stop.set)
+        run_stream(a, cam, loc, Kir, cal, out, stop)
+
+
+def run_stream(a, cam, loc, Kir, cal, out, stop):
     from cam_motion import camera_motion, moved_pose
 
-    ref_ir = cv2.imread(cal["ref_frames"]["ir"], 0) if cal.get("ref_frames", {}).get("ir") else None
-    Kir = np.array([[K.fx, 0, K.ppx], [0, K.fy, K.ppy], [0, 0, 1.0]])
+    gemini = a.camera == "gemini"
+    ref_ir = None
+    if gemini and cal.get("reference"):
+        path = gc.DATA / cal["reference"]
+        ref_ir = cv2.imread(str(path), 0)
+        if ref_ir is None or ref_ir.shape != loc.shape:
+            raise ValueError(f"Missing or invalid Gemini calibration reference: {path}")
+    elif not gemini and cal.get("ref_frames", {}).get("ir"):
+        ref_ir = cv2.imread(cal["ref_frames"]["ir"], 0)
 
     def measure_motion(L, R):
         """-> (corrected pose or None, result dict). The D435i's motion since the calibration, from the background."""
@@ -248,8 +330,7 @@ def live(a, cal: dict, box: dict) -> None:
         return moved_pose(loc.R_cal, loc.t_cal, r["R"], r["t"]), r
 
     # empty scene: now, and again on {"cmd": "learn_empty"} from the deploy (arm at home, paddle empty)
-    learn = {"on": False, "frames": [], "done": 0}
-    lock = threading.Lock()
+    learning = None
 
     def take_empty(frames):
         L = np.median(np.array([f[0] for f in frames]), axis=0).astype(np.uint8)
@@ -257,38 +338,41 @@ def live(a, cal: dict, box: dict) -> None:
         loc.set_empty(L, R)
 
     def cmd_rx():
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", CMD_PORT))
-        while True:
+        nonlocal learning
+        while out is not None:
             try:
-                m = json.loads(s.recvfrom(4096)[0])
-            except (ValueError, OSError):
+                m = json.loads(out.recvfrom(4096)[0])
+            except BlockingIOError:
+                return
+            except ValueError:
                 continue
-            if m.get("cmd") == "learn_empty":
-                with lock:
-                    if m.get("on"):
-                        learn["on"], learn["frames"] = True, []
-                    else:
-                        learn["on"] = False
-                        if len(learn["frames"]) >= 5:
-                            take_empty(learn["frames"])
-                            learn["done"] += 1
-                            print(f"\n已重新拍无球画面（{len(learn['frames'])} 帧，机械臂在初始姿态）", flush=True)
+            if isinstance(m, dict) and m.get("cmd") == "learn_empty":
+                if m.get("on"):
+                    learning = []
+                elif learning is not None:
+                    if len(learning) >= 5:
+                        take_empty(learning)
+                        print(f"\n已重新拍无球画面（{len(learning)} 帧，机械臂在初始姿态）", flush=True)
+                    learning = None
 
-    try:
-        threading.Thread(target=cmd_rx, daemon=True).start()
-    except OSError:
-        pass
     print("开始时请确认：拍子上没有球、手不在画面里（3 秒）……", flush=True)
-    fr = []
+    fr = deque(maxlen=21)
     t_end = time.time() + 3.0
     while time.time() < t_end:
         _, _, L, R = cam.grab()
         fr.append((L, R))
-    take_empty(fr[::3])
+    take_empty(fr)
+    fr.clear()
     # has the D435i moved since the calibration? (a bump turns and shifts it; measured from the background)
     pose, r = measure_motion(loc.empty_L, loc.empty_R)
-    if pose is None:
+    if gemini:
+        if pose is None:
+            print(f"背景不足以核验 Gemini 外参（{r.get('reason')}），请确认相机和底座未移动。")
+        elif loc.pose_change_mm(*pose) >= 5.0:
+            raise RuntimeError("Gemini 与标定时相比偏差超过 5 mm，检查固定并重标定。")
+        # Monitor subsequent shifts against the empty scene, never auto-adjust the Gemini extrinsics.
+        ref_ir = loc.empty_L
+    elif pose is None:
         print(f"！没能确认 D435i 和标定时是否一致（{r.get('reason')}）：按原标定运行。"
               "如果相机被大幅挪动过，要重新标定（real/calibrate_cams.py）")
     else:
@@ -308,16 +392,16 @@ def live(a, cal: dict, box: dict) -> None:
     watch = {"pending": None, "fails": 0}
 
     def watcher():
-        while True:
-            time.sleep(5.0)
+        while not stop.wait(5.0):
             pair = latest["pair"]
             if pair is None:
                 continue
             pose, r = measure_motion(*pair)
             if pose is None:
+                watch["pending"] = None
                 watch["fails"] += 1
                 if watch["fails"] == 3:
-                    print(f"\n！连续 3 次没能确认 D435i 的位置（{r.get('reason')}）：画面被挡住了？", flush=True)
+                    print(f"\n！连续 3 次没能确认相机的位置（{r.get('reason')}）：画面被挡住了？", flush=True)
                 continue
             watch["fails"] = 0
             ch = loc.pose_change_mm(*pose)
@@ -326,6 +410,9 @@ def live(a, cal: dict, box: dict) -> None:
                 continue
             prev = watch["pending"]
             if prev is not None and float(1000 * np.linalg.norm((prev[0] @ loc.c0 + prev[1]) - (pose[0] @ loc.c0 + pose[1]))) < 2.0:
+                if gemini:
+                    stop.set()
+                    return
                 loc.set_pose(*pose)
                 watch["pending"] = None
                 print(f"\n！D435i 被碰了：转 {r['deg']:.2f}°、移 {r['mm']:.1f} mm（相对标定），已自动修正（球位置变化 {ch:.0f} mm）。"
@@ -334,38 +421,42 @@ def live(a, cal: dict, box: dict) -> None:
                 watch["pending"] = pose
 
     threading.Thread(target=watcher, daemon=True).start()
-    print(f"无球画面已拍。认球规则：亮度 {box['g_lo']}–{box['g_hi']}、球半径约 {box.get('r_ref', 0):.1f} px（来自 {a.box_src}）；"
+    print(f"无球画面已拍。左红外亮度 {loc.fin.g_lo}–{loc.fin.g_hi}、球半径约 {loc.fin.r_ref or 0:.1f} px（来自 {a.box_src}）；"
           + (f"工作空间（回球）：x {RETURN_BOX[0]}、y {RETURN_BOX[1]}、z {RETURN_BOX[2]} m（从人到拍子的通道）"
              if a.volume == "return" else
              f"工作空间：拍子中心 {np.round(loc.c0, 3)} 周围 ±{100 * COLUMN_HALF:.0f} cm、拍面上方 "
              f"{100 * COLUMN_Z[0]:.0f}…{100 * COLUMN_Z[1]:.0f} cm")
-          + f"\n发送到 {DEPLOY[0]}:{DEPLOY[1]}。Ctrl+C 结束。", flush=True)
+          + (f"\n发送到 {DEPLOY[0]}:{DEPLOY[1]}。" if out else "\n仅诊断，未开启 UDP。") + "Ctrl+C 结束。", flush=True)
 
-    if "global" not in getattr(cam, "domain", "global").lower():
+    if not gemini and "global" not in getattr(cam, "domain", "global").lower():
         print(f"！D435i 时间戳不是主机时钟（{cam.domain}）：部署程序会把所有测量当成过期的")
     n = n1 = namb = 0
-    ms, lat = [], []
+    ms, lat = deque(maxlen=200), deque(maxlen=200)
     last_print = time.time()
+    last_count = 0
     last_fn = None
     gaps = 0
     show_every = 9
     try:
         while True:
             t, fn, L, R = cam.grab()
+            if stop.is_set():
+                raise RuntimeError("Gemini 背景连续两次提示相机移动，已停止。检查固定并重新标定。")
             if last_fn is not None and fn > last_fn + 1:
                 gaps += fn - last_fn - 1
             last_fn = fn
             latest["pair"] = (L, R)
-            with lock:
-                if learn["on"] and len(learn["frames"]) < 60:
-                    learn["frames"].append((L, R))
+            cmd_rx()
+            if learning is not None and len(learning) < 21:
+                learning.append((L, R))
             t0 = time.perf_counter()
             pts, nl, nr = loc.locate(L, R)
             ms.append(1000 * (time.perf_counter() - t0))
             n += 1
             if len(pts) == 1:
                 n1 += 1
-                out.sendto(json.dumps(loc.message(t, pts[0][0], fn)).encode(), DEPLOY)
+                if out is not None and (not gemini or 0 <= time.time() - t < 0.15):
+                    out.sendto(json.dumps(loc.message(t, pts[0][0], fn)).encode(), DEPLOY)
                 lat.append(1000 * (time.time() - t))
             elif pts:
                 namb += 1
@@ -382,29 +473,45 @@ def live(a, cal: dict, box: dict) -> None:
                 if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                     break
             if time.time() - last_print > 2.0:
+                rate = (n - last_count) / (time.time() - last_print)
+                last_count = n
                 last_print = time.time()
-                print(f"\r{n} 帧：恰好一个球 {100 * n1 / n:.0f}%、几个候选（不发） {100 * namb / n:.0f}%；"
-                      f"处理 {np.median(ms[-200:]):.1f} ms/帧（95% {np.percentile(ms[-200:], 95):.1f}）；"
-                      f"曝光→发出 {np.median(lat[-200:]) if lat else float('nan'):.0f} ms；相机丢帧 {gaps}   ",
+                detail = f" 拒收 {cam.rejected}" if gemini else ""
+                if a.no_udp and len(pts) == 1:
+                    detail += f" 球心(m) {np.round(pts[0][0], 4)}"
+                print(f"\r{n} 帧 {rate:.1f} fps：恰好一个球 {100 * n1 / n:.0f}%、几个候选（不发） {100 * namb / n:.0f}%；"
+                      f"处理 {np.median(ms):.1f} ms/帧（95% {np.percentile(ms, 95):.1f}）；"
+                      f"端到端 {np.median(lat) if lat else float('nan'):.0f} ms；相机丢帧 {gaps}{detail}   ",
                       end="", flush=True)
     except KeyboardInterrupt:
         pass
     finally:
-        cam.close()
         print(f"\n结束：{n} 帧，恰好一个球 {n1}，几个候选 {namb}，相机丢帧 {gaps}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--camera", choices=["d435", "gemini"], default="d435")
+    ap.add_argument("--no-udp", action="store_true", help="diagnostics only, no sockets")
     ap.add_argument("--show", action="store_true", help="window: left infrared image with the candidates (10 Hz)")
     ap.add_argument("--box", type=Path, default=None,
                     help="JSON with g_lo, g_hi, r_ref (default: the newest infrared recording's step 2)")
-    ap.add_argument("--exposure", type=int, default=1000, help="us (same as the recordings)")
-    ap.add_argument("--gain", type=int, default=80)
+    add_camera_args(ap)
     ap.add_argument("--replay", type=Path, default=None, help="offline check on a recording directory")
     ap.add_argument("--volume", choices=["bounce", "return"], default="bounce",
                     help="return: the whole corridor from the player to the paddle (real/deploy_return.py)")
     a = ap.parse_args()
+    if a.camera == "gemini":
+        if a.volume != "bounce" or a.box:
+            ap.error("Gemini supports bounce only. Use tools/gemini.py learn instead of --box.")
+        if a.replay:
+            replay_gemini(a.replay)
+            return
+        if a.fps != 90 and not a.no_udp:
+            ap.error("Gemini bounce requires 90 fps. Use --no-udp for other profiles.")
+        a.box_src = "logs/gemini/ball.json"
+        live(a, gc.read(gc.DATA / "calibration.json"), gc.read(gc.DATA / "ball.json"))
+        return
     if not CAL.exists():
         raise SystemExit("没有外参标定 logs/calib/cams_to_base.json：先运行 real/calibrate_cams.py")
     cal = json.loads(CAL.read_text())
@@ -423,4 +530,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, RuntimeError, KeyError, OSError) as error:
+        sys.exit(f"ball_stream: {error}")
+    except KeyboardInterrupt:
+        sys.exit("已停止")

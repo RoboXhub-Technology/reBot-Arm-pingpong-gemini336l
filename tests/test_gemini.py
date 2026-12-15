@@ -1,0 +1,250 @@
+"""No hardware, SDK, network, MuJoCo or CAN. Run python -m unittest discover -s tests -v."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import ball_stream as bs
+import gemini
+import gemini_calibration as gc
+import read_joints
+from rebot_lab.perception.orbbec import Gemini, stereo, stereo_geometry
+
+PROFILE = dict(model="Gemini 336L", serial="TEST", firmware="mock", width=640, height=480, fps=90,
+               K=[[400., 0., 320.], [0., 400., 240.], [0., 0., 1.]], baseline_m=.095,
+               rectification="device", exposure=1000, gain=20, laser=False)
+R = np.array([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])
+T = np.array([-.44, .685, .76])
+EMPTY = np.full((2, 480, 640), 24, np.uint8)
+
+
+def samples():
+    points = []
+    for x in (.35, .44, .53):
+        for y in (-.07, .07):
+            for z in (.36, .48, .58):
+                base = np.array([x, y, z])
+                points.append(dict(base_m=base.tolist(), camera_m=(R @ base + T).tolist()))
+    return dict(profile=PROFILE, points=points)
+
+
+def image(centers=(240,)):
+    images = EMPTY.copy()
+    for y in centers:
+        for im, x, gray in zip(images, (320, 270), (210, 110)):
+            cv2.circle(im, (x, y), 10, gray, -1)
+    return images
+
+
+class TestCalibration(unittest.TestCase):
+    def test_fit_and_guard(self):
+        cal = gc.solve(samples())
+        self.assertLess(max(cal["loo_mm"]), 1e-8)
+        np.testing.assert_allclose(cal["R_cam_from_base"], R, atol=1e-10)
+        np.testing.assert_allclose(cal["t_cam_from_base"], T)
+        gc.check_view(cal)
+        with self.assertRaises(ValueError):
+            gc.check_view(dict(cal, t_cam_from_base=[-.44, .3, .76]))
+        bad = samples()
+        bad["points"][4]["camera_m"][0] += .03
+        with self.assertRaisesRegex(ValueError, "Leave-one-out"):
+            gc.solve(bad)
+        for p in bad["points"]:
+            p["base_m"][2] = .36
+        with self.assertRaisesRegex(ValueError, "spread"):
+            gc.solve(bad)
+        with self.assertRaisesRegex(ValueError, "at least"):
+            gc.solve(dict(bad, points=bad["points"][:6]))
+
+    def test_fk(self):
+        center = gc.ball_center(gc.paddle_chain(), gc.spec.BOUNCE.DEFAULT_JOINT_POS, np.zeros(6), .8)
+        np.testing.assert_allclose(center, [.44, 0., .3808], atol=.0001)
+        with self.assertRaises(RuntimeError):
+            gemini.read_pose(lambda: np.array([np.nan] * 6))
+
+    def test_read_only(self):
+        robot = Mock()
+        ctrl = Mock()
+        motors = {name: Mock() for name in gc.spec.JOINT_NAMES}
+        for i, m in enumerate(motors.values()):
+            m.robstride_get_param_f32.return_value = i / 10
+        robot._motor_map = motors
+        robot._ctrl_map = {"controller": ctrl}
+        with patch.object(read_joints, "_load_sdk_rebotarm_class", return_value=lambda config: robot):
+            with read_joints.joint_reader() as read:
+                np.testing.assert_allclose(read(), np.arange(6) / 10.)
+        self.assertEqual([m[0] for m in robot.method_calls], ["connect"])
+        ctrl.close.assert_called_once()
+        for motor in motors.values():
+            motor.robstride_get_param_f32.assert_called_once_with(0x7019)
+
+    def test_rejected_confirmation_does_not_connect(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch.object(gc, "LEVEL", Path(tmp) / "level.json"), patch("builtins.input", return_value="no"), \
+                patch.object(read_joints, "joint_reader") as reader:
+            gc.write(gc.LEVEL, {"level_offset_deg": [0.] * 6})
+            gc.write(gc.DATA / "ball.json", gc.learn(PROFILE, EMPTY, image()))
+            with self.assertRaises(SystemExit):
+                gemini.collect(NS(profile=PROFILE), NS(read_joints=True, face_layer_mm=.8))
+            reader.assert_not_called()
+
+    def test_saved_solve_without_camera_and_no_overwrite_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch.object(gemini, "Gemini", side_effect=AssertionError):
+            gc.write(gc.DATA / "ball.json", gc.learn(PROFILE, EMPTY, image()))
+            path = gc.DATA / "points.json"
+            target = gc.DATA / "calibration.json"
+            gc.write(path, samples())
+            with patch.object(sys, "argv", ["gemini.py", "calibrate", "--from-saved", str(path)]):
+                gemini.main()
+                good = target.read_bytes()
+                gc.write(path, dict(samples(), points=[]))
+                with self.assertRaises(ValueError):
+                    gemini.main()
+                self.assertEqual(good, target.read_bytes())
+
+
+class TestStereo(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cal = gc.solve(samples())
+        cls.appearance = gc.learn(PROFILE, EMPTY, image())
+
+    def test_inconsistent_profiles_refused(self):
+        for field, value in (("serial", "OTHER"), ("width", 848), ("gain", 16), ("baseline_m", .096),
+                             ("K", np.eye(3).tolist()), ("fps", 60)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bs.gemini_locator(self.cal, self.appearance, dict(PROFILE, **{field: value}))
+        for bad in (dict(self.cal, passed=False), dict(self.cal, t_cam_from_base=[0, 0, 0]),
+                    {"d435": {"ir1": {}}}):
+            with self.assertRaises(ValueError):
+                bs.gemini_locator(bad, self.appearance, PROFILE)
+
+    def test_learn_measure_and_locate(self):
+        boxes = self.appearance["boxes"]
+        self.assertNotEqual(boxes[0], boxes[1])
+        finders = [gc.GrayFinder(**b) for b in boxes]
+        measured = gc.measure(stereo(PROFILE), finders, [image()] * 5)
+        np.testing.assert_allclose(measured, [0, 0, .76], atol=1e-6)
+        loc = bs.gemini_locator(self.cal, self.appearance, PROFILE)
+        loc.set_empty(*EMPTY)
+        one, _, _ = loc.locate(*image())
+        self.assertEqual(len(one), 1)
+        np.testing.assert_allclose(one[0][0], [.44, 0, .685], atol=1e-6)
+        for pair in (EMPTY, image()[::-1], [image()[0], image((244,))[1]], [image()[0], EMPTY[1]]):
+            self.assertEqual(loc.locate(*pair)[0], [])
+        self.assertEqual(len(loc.locate(*image((200, 300)))[0]), 2)
+        with self.assertRaises(ValueError):
+            gc.learn(PROFILE, EMPTY, EMPTY)
+        with self.assertRaises(ValueError):
+            gc.measure(stereo(PROFILE), finders, [EMPTY] * 5)
+
+    def test_projected_images_through_calibration(self):
+        session = samples()
+        camera = stereo(PROFILE)
+        finders = [gc.GrayFinder(**box) for box in self.appearance["boxes"]]
+        for row in session["points"]:
+            pc = row["camera_m"]
+            u, v, ur, _ = camera.project(pc)
+            radius = camera.radius_px(pc, .020)
+            images = EMPTY.copy()
+            for im, x, gray in zip(images, (u, ur), (210, 110)):
+                cv2.circle(im, (round(x*256), round(v*256)), round(radius*256), gray, -1, cv2.LINE_AA, 8)
+            row["camera_m"] = gc.measure(camera, finders, [images]).tolist()
+        cal = gc.solve(session)
+        loc = bs.gemini_locator(cal, self.appearance, PROFILE)
+        loc.set_empty(*EMPTY)
+        pt = loc.locate(*image())[0][0][0]
+        self.assertLess(np.linalg.norm(pt - [.44, 0, .685]), .005)
+
+    def test_relearn_empty_command_and_controller(self):
+        from deploy_bounce import Bouncer
+
+        loc = bs.gemini_locator(self.cal, self.appearance, PROFILE)
+        cam = Mock(B=.095)
+        cam.grab.side_effect = [(0., 0, *EMPTY)] + [(4., i, *image()) for i in range(1, 7)] + [KeyboardInterrupt]
+        udp = Mock()
+        on, off = [(json.dumps(dict(cmd="learn_empty", on=x)).encode(), None) for x in (True, False)]
+        udp.recvfrom.side_effect = [on] + [BlockingIOError()] * 5 + [off, BlockingIOError()]
+        a = NS(camera="gemini", no_udp=False, volume="bounce", show=False, box_src="mock")
+        with patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1.] + [4.] * 50), perf_counter=lambda: 0.)), \
+                patch.object(bs.threading, "Thread"):
+            bs.run_stream(a, cam, loc, np.asarray(PROFILE["K"]), self.cal, udp, Mock(is_set=lambda: False))
+        np.testing.assert_equal(loc.empty_L, image()[0])
+        self.assertEqual(udp.sendto.call_count, 5)
+        packet = json.loads(udp.sendto.call_args.args[0])
+        pos, ray = Bouncer.to_base(None, packet)
+        np.testing.assert_allclose(pos, [.44, 0., .685])
+        np.testing.assert_allclose(ray, [0., 1., 0.])
+
+    def test_stale_level_and_moved_camera(self):
+        with patch.object(gc, "level_deg", return_value=np.ones(6)), self.assertRaisesRegex(ValueError, "leveling"):
+            bs.gemini_locator(dict(self.cal, level_deg=[0.] * 6), self.appearance, PROFILE)
+        cam = Mock(profile=PROFILE, matrix=np.asarray(PROFILE["K"]), B=.095, domain="global")
+        cam.grab.return_value = (0., 0, *EMPTY)
+        a = NS(camera="gemini", no_udp=True, gain=None)
+        shift = dict(ok=True, R=np.eye(3), t=np.array([0., .02, 0.]))
+        with patch.object(bs, "Gemini", return_value=cam), patch.object(bs.cv2, "imread", return_value=EMPTY[0]), \
+                patch("cam_motion.camera_motion", return_value=shift), \
+                patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1., 4.]))), self.assertRaises(RuntimeError):
+            bs.live(a, dict(self.cal, reference="ref.png"), self.appearance)
+        cam.close.assert_called_once()
+
+    def test_record_and_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch("builtins.input", return_value=""), patch.object(gemini, "snapshot", return_value=EMPTY):
+            gc.write(gc.DATA / "ball.json", self.appearance)
+            gc.write(gc.DATA / "calibration.json", self.cal)
+            cam = Mock(profile=PROFILE, domain="global", fps=90, skew_us=2, rejected=0, shape=(480, 640))
+            cam.grab.side_effect = [(10., 1, *image()), (11., 2, *EMPTY), (12., 3, *image((200, 300)))]
+            clock = Mock(monotonic=Mock(side_effect=[0, .01, .02, .03, 1, 1]), time=lambda: 12.,
+                         strftime=lambda fmt: "mock")
+            with patch.object(gemini, "time", clock):
+                gemini.record(cam, NS(seconds=.1, show=False))
+            dest = gc.DATA / "mock"
+            with patch.object(bs.socket, "socket", side_effect=AssertionError):
+                self.assertEqual(bs.replay_gemini(dest), (1, 1))
+            row = json.loads((dest / "track.jsonl").read_text())
+            self.assertEqual(set(row), {"t", "n", "ball_base", "ray"})
+            self.assertEqual(row["n"], 1)
+            self.assertEqual(row["t"], 10.)
+            np.testing.assert_allclose(row["ray"], [0, 1, 0])
+            np.testing.assert_allclose(row["ball_base"], [.44, 0., .685])
+            (dest / "pairs.y8").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                bs.replay_gemini(dest)
+
+    def test_stream_unique_and_no_udp(self):
+        for dry in (True, False):
+            cam = Mock(profile=PROFILE, matrix=np.asarray(PROFILE["K"]), B=.095, domain="global")
+            cam.grab.side_effect = [(0., 0, *EMPTY), (4., 1, *image()), (4., 2, *image((200, 300))), KeyboardInterrupt]
+            a = NS(camera="gemini", no_udp=dry, volume="bounce", show=False, box_src="mock", gain=None)
+            with patch.object(bs, "Gemini", return_value=cam), patch.object(bs.socket, "socket") as sock, \
+                    patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1., 4.] + [4.] * 20), perf_counter=lambda: 0.)):
+                udp = sock.return_value.__enter__.return_value
+                udp.recvfrom.side_effect = BlockingIOError()
+                bs.live(a, self.cal, self.appearance)
+                if dry:
+                    sock.assert_not_called()
+                else:
+                    udp.bind.assert_called_once_with(("127.0.0.1", 9871))
+                    udp.sendto.assert_called_once()
+                    packet, target = udp.sendto.call_args.args
+                    self.assertEqual(target, ("127.0.0.1", 9870))
+                    self.assertEqual(json.loads(packet)["n"], 1)
+            cam.close.assert_called_once()
+
+    def test_d435_locator_still_works(self):
+        cal = dict(d435={"ir1": dict(R_cam_from_base=R, t_cam_from_base=T)}, points=[dict(P=[.44, 0, .38])])
+        loc = bs.IrBallLocator(cal, dict(g_lo=90, g_hi=255, r_ref=10), 400, 400, 320, 240, .095)
+        loc.set_empty(*EMPTY)
+        np.testing.assert_allclose(loc.locate(*image())[0][0][0], [.44, 0., .685], atol=1e-6)
