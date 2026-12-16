@@ -54,6 +54,8 @@ V = spec.BOUNCE_V5
 HOME = spec.BOUNCE.DEFAULT_JOINT_POS.copy()
 CAL_FILE = ROOT / "logs" / "bounce" / "camera_to_base.json"
 J4, J6 = 3, 5
+DEMO_MAX_S = 5.0
+LONG_TEST_MAX_S = 30.0
 
 
 def rot_z(a: float) -> np.ndarray:
@@ -491,10 +493,12 @@ class Bouncer:
         # ---- run
         qv, _ = self.state_q()
         self.ema.reset(qv)
-        t0 = now()
+        # Camera timestamps use wall time. Keep the real run limit independent of clock corrections.
+        timer = time.monotonic if sim is None else now
+        t0 = timer()
         hits, apex, prev_vz, top = 0, [], None, -1e9
         reason = "time"
-        while now() - t0 < max_s:
+        while timer() - t0 < max_s:
             qv, dq = self.state_q()
             pad = self.paddle_now(qv, now())
             est = self.sense(now(), pad, qv)
@@ -534,7 +538,7 @@ class Bouncer:
                 self.log.writerow([f"{now():.4f}", int(shadow), *np.round(qv, 4), *np.round(target, 4),
                                    *np.round(p, 4), *np.round(v, 3), *np.round(raw, 3)])
             self.arm.tick()
-        dur = now() - t0
+        dur = timer() - t0
         # back to home smoothly (EMA from the last target)
         q_from = self.arm._target.copy()
         self.phase = "home"
@@ -750,10 +754,13 @@ def load_demo():
 
 
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
     ap.add_argument("--backend", choices=["mujoco", "real"], default="mujoco")
     ap.add_argument("--policy", type=Path, required=True, help=".npz (tools/onnx_to_npz.py) or .onnx with a .npz next to it")
     ap.add_argument("--demo", action="store_true", help="Gemini restricted view, drops only, no wrist; real defaults to shadow")
+    ap.add_argument("--long-test", action="store_true",
+                    help="one --demo --mode run drop with an explicit --max-s above 5 and at most 30")
     ap.add_argument("--mode", choices=["run", "shadow", "relay", "relay-shadow"],
                     help="shadow: the policy runs on the real ball but the arm holds home (check the actions first); "
                          "relay: wrist-camera balance catches and centers the ball, then the policy bounces it, and "
@@ -822,19 +829,26 @@ def parse_args(argv=None):
                    help="simulated D435i position in the base frame (default 0.2 -0.6 0.9 = the old layout, looking "
                         "down; the 2026-12-06 layout: 0.466 -0.565 0.488, level, from the side)")
     a = ap.parse_args(argv)
+    if a.long_test and (not a.demo or a.mode != "run"):
+        ap.error("--long-test requires --demo and explicit --mode run")
     a.mode = a.mode or ("shadow" if a.demo and a.backend == "real" else "run")
     if a.episodes is None:
         a.episodes = 1 if a.demo else 5
     if a.max_s is None:
-        a.max_s = 5.0 if a.demo else 30.0
+        a.max_s = DEMO_MAX_S if a.demo else 30.0
     if a.demo:
         if a.cams != "calib" or a.mode.startswith("relay") or a.learn_scale or a.recalibrate:
             ap.error("--demo uses the saved Gemini calibration, no relay or tracker calibration")
         if (not 0 < a.max_joint_speed <= V.MAX_TARGET_RATE or not 0 < a.zero_tol <= 0.15
                 or a.no_blacklist or a.sim_truth_ball):
             ap.error("--demo requires the normal speed, zero-pose and measurement guards")
-        if a.backend == "real" and (a.yes or a.episodes != 1 or not 0 < a.max_s <= 5):
-            ap.error("Real --demo is a single drop, max 5 s, with manual confirmation")
+        if a.backend == "real" and (a.yes or a.episodes != 1):
+            ap.error("Real --demo is a single drop with manual confirmation")
+        if a.long_test:
+            if a.episodes != 1 or not DEMO_MAX_S < a.max_s <= LONG_TEST_MAX_S:
+                ap.error("--long-test requires one drop and explicit 5 < --max-s <= 30")
+        elif a.backend == "real" and not 0 < a.max_s <= DEMO_MAX_S:
+            ap.error("Real --demo requires 0 < --max-s <= 5 without --long-test")
         a.no_wrist, a.udp_port, a.start = True, bounce_demo.PORT, "drop"
     return a
 
@@ -847,6 +861,9 @@ def main() -> None:
         except (ValueError, KeyError, OSError) as exc:
             raise SystemExit(f"Gemini demo: {exc}") from exc
         print(f"Gemini demo: {a.mode}, UDP {a.udp_port}, ±12 cm, -5 to +50 cm, drop only.")
+        if a.long_test:
+            print(f"LONG TEST: one ball, up to {a.max_s:g} s of active bouncing. Check J3 temperature before starting.",
+                  flush=True)
     if a.ekf_gravity is None:
         a.ekf_gravity = 9.59 if a.backend == "real" else a.sim_ball_geff
 
@@ -1015,6 +1032,8 @@ def main() -> None:
         if a.backend == "real":
             what = "SHADOW mode: the arm stays at home, the policy only computes" if shadow else \
                 "the arm will BOUNCE the ball (fast moves within the training window)"
+            if a.long_test:
+                what += f" for up to {a.max_s:g} s"
             if not ask(f"{what}. Ready?"):
                 return
         rng = np.random.default_rng(a.seed)

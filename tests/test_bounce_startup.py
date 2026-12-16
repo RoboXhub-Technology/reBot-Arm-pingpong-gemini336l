@@ -36,8 +36,8 @@ class TestBounceStartup(unittest.TestCase):
         self.bouncer = stack.enter_context(patch.object(db, "Bouncer")).return_value
         policy = tmp / "policy.npz"
         policy.touch()
-        stack.enter_context(patch.object(sys, "argv", ["deploy_bounce.py", "--backend", "real",
-                                                       "--policy", str(policy), "--demo", "--mode", "shadow"]))
+        self.argv = ["deploy_bounce.py", "--backend", "real", "--policy", str(policy), "--demo"]
+        stack.enter_context(patch.object(sys, "argv", self.argv))
         self.answer = stack.enter_context(patch("builtins.input", side_effect=["yes", "yes"]))
 
     def test_refusal_never_connects(self):
@@ -98,6 +98,26 @@ class TestBounceStartup(unittest.TestCase):
         self.bouncer.episode.assert_not_called()
         np.testing.assert_array_equal(self.arm.ramp_to.call_args.args[0], db.spec.REST_JOINT_POS)
         self.sdk.disable_all.assert_called_once()
+
+    def test_long_test_cancellation_before_active_bouncing_folds(self):
+        self.argv.extend(["--mode", "run", "--long-test", "--max-s", "10"])
+        self.answer.side_effect = ["yes", "no"]
+        db.main()
+        self.assertIn("10 s", self.answer.call_args.args[0])
+        self.bouncer.episode.assert_not_called()
+        np.testing.assert_array_equal(self.arm.ramp_to.call_args.args[0], db.spec.REST_JOINT_POS)
+        self.sdk.disable_all.assert_called_once()
+
+    def test_long_test_runs_once_with_selected_limit(self):
+        self.argv.extend(["--mode", "run", "--long-test", "--max-s", "30"])
+        self.bouncer.episode.return_value = dict(seconds=30., hits=89, apex_mean=.2, apex_std=.01, reason="time")
+        db.main()
+        self.assertEqual(self.answer.call_count, 2)
+        self.assertIn("30 s", self.answer.call_args.args[0])
+        self.bouncer.episode.assert_called_once_with(30., False, 60., None)
+        np.testing.assert_array_equal(self.arm.ramp_to.call_args.args[0], db.spec.REST_JOINT_POS)
+        self.sdk.disable_all.assert_called_once()
+        self.sdk.disconnect.assert_called_once()
 
     def test_one_shadow_episode_and_normal_shutdown(self):
         self.bouncer.episode.return_value = dict(seconds=.4, hits=1, apex_mean=.12,

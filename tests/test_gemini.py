@@ -443,6 +443,68 @@ class TestGeminiDemo(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 parse_args(args + ["--demo"] + bad)
 
+    def test_long_test_requires_explicit_single_bounded_run(self):
+        from deploy_bounce import parse_args
+
+        base = ["--backend", "real", "--policy", "test.npz"]
+        run = ["--demo", "--mode", "run", "--long-test"]
+        for seconds in ("10", "20", "30"):
+            a = parse_args(base + run + ["--max-s", seconds])
+            self.assertEqual((a.episodes, a.max_s, a.udp_port, a.start), (1, float(seconds), 9874, "drop"))
+            self.assertTrue(a.no_wrist)
+        invalid = [
+            ["--mode", "run", "--long-test", "--max-s", "10"],
+            ["--demo", "--long-test", "--max-s", "10"],
+            ["--demo", "--mode", "shadow", "--long-test", "--max-s", "10"],
+            ["--demo", "--mode", "run", "--max-s", "10"],
+            ["--demo", "--mode", "run", "--long", "--max-s", "10"],
+            run,
+        ]
+        invalid.extend(run + ["--max-s", s] for s in ("0", "5", "30.01", "inf", "nan"))
+        for flags in (["--episodes", "2"], ["--yes"], ["--max-joint-speed", "6.1"], ["--zero-tol", ".16"],
+                      ["--cams", "tracker"], ["--no-blacklist"], ["--sim-truth-ball"]):
+            invalid.append(run + ["--max-s", "10"] + flags)
+        with patch.object(sys, "stderr"):
+            for args in invalid:
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    parse_args(base + args)
+
+    def test_long_test_still_checks_every_tick_after_five_seconds(self):
+        import deploy_bounce as db
+
+        model = db.Model()
+        home, _ = model.paddle(db.HOME)
+        args = db.parse_args(["--backend", "real", "--demo", "--policy", "test.npz", "--mode", "run",
+                              "--long-test", "--max-s", "10", "--ekf-gravity", "9.59"])
+        cal = dict(yaw_deg=0., t=[0., 0., 0.], level_offset_deg=[0.]*6)
+        for reason in ("time", "ball lost (camera)", "ball outside demo volume"):
+            with self.subTest(reason=reason):
+                arm = Mock(_target=db.HOME.copy())
+                policy = Mock(return_value=np.zeros(6))
+                # The camera clock steps back at 6 s. The duration limit must not move.
+                def elapsed():
+                    return (arm.tick.call_count - 1) / 50.
+
+                def now():
+                    return 100. + elapsed() - (1. if elapsed() >= 6. else 0.)
+
+                obj = db.Bouncer(arm, Mock(), now, policy, model, cal, args)
+                obj.state_q = lambda: (db.HOME, np.zeros(6))
+
+                def sense(t, pad, q):
+                    obj.recent = [t]*4
+                    obj.last_meas = t - (.11 if elapsed() >= 6. and reason == "ball lost (camera)" else .01)
+                    x = .13 if elapsed() >= 6. and reason == "ball outside demo volume" else 0.
+                    return home + [x, 0., .18], np.array([0., 0., -.6])
+
+                obj.sense = sense
+                with patch.object(db, "time", NS(monotonic=elapsed)):
+                    result = obj.episode(args.max_s, False, args.wait_s)
+                expected = 10 if reason == "time" else 6
+                self.assertEqual((result["reason"], result["seconds"]), (reason, expected))
+                self.assertEqual(policy.call_count, 50 * expected)
+                np.testing.assert_allclose(arm.command.call_args.args[0], db.HOME)
+
     def test_demo_replay_requires_explicit_mode(self):
         d = self.data
         gc.write(d / "record.json", dict(calibration=self.cal, appearance=self.ball, profile=PROFILE,
