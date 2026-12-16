@@ -154,7 +154,7 @@ class TestCalibration(unittest.TestCase):
             gemini.read_pose(lambda: np.array([np.nan] * 6))
 
     def test_read_only(self):
-        robot = Mock()
+        robot = Mock(joint_names=list(gc.spec.JOINT_NAMES), has_gripper=False, _protection=None)
         ctrl = Mock()
         motors = {name: Mock() for name in gc.spec.JOINT_NAMES}
         for i, m in enumerate(motors.values()):

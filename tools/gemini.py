@@ -155,7 +155,7 @@ def collect(cam, args):
             raise ValueError("请先完成球拍调平，缺少 " + str(gc.LEVEL))
         session.update(level_deg=gc.level_deg().tolist(), layer_mm=args.face_layer_mm)
         chain = gc.paddle_chain()
-        if input("将独占 can0 只读六轴，不使能电机。确认已折叠归零、支撑可靠、现场清空、手握急停，输入 yes：").strip() != "yes":
+        if input("将独占六轴配置中指定的 CAN 通道读取角度，不使能电机。确认已折叠归零、支撑可靠、现场清空、手握急停，输入 yes：").strip() != "yes":
             raise SystemExit("已取消，不连接 CAN")
         reader_context = joint_reader()
         prompt = "手动摆位并稳定支撑，回车采点"

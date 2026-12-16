@@ -71,7 +71,17 @@ python tools/gemini.py learn --gray 20 128
 
 ### 3.2 拍面调平（真机会移动）
 
-在装好机械臂 SDK 的环境中，从同一个项目根目录操作。调平独立于相机外参，首次调平不用启动相机进程。先按[原项目说明](en/demo2_ball_bounce.md)验证仿真。确保六轴处于折叠零位（每轴 ±0.15 rad 内）、现场清空、仅此进程使用 can0，本人手握急停。驱动会在交互确认前启动，退出路径可能回零。**准备好后才执行下方命令，并由现场操作者亲自输入确认。** 机械臂会缓慢到颠球位、调整拍面，结束时回到折叠位。异常立即停止。
+在装好机械臂 SDK 的环境中，从项目根目录先做离线检查。下面的命令会实际导入 SDK 并解析六轴配置，不打开 CAN，也不使能电机。
+
+```bash
+python real/read_joints.py --check-sdk
+```
+
+核对 `SDK_OK` 中的 `channel`、`joints=6` 和 `gripper=False`。对 PEAK PCAN-USB，可用 `ls -d /sys/bus/usb/drivers/peak_usb/*/net/*` 查看本次分配的接口。确保 `real/config/rebotarm_rs_arm_only.yaml` 的 `channel` 与实际接线对应，例如 `can2`。重启或重新插拔后重新核对。离线检查通过后仍需验证总线和六轴反馈。
+
+若 SDK 在 `from .temperature import ...` 处报相对导入错误，更新本项目的 `real/drivers.py`，并确认同一个 SDK 目录内有配套的 `rebotarm.py` 和 `temperature.py`。不要注释温度保护代码。新版 SDK 连接时会开启温度监测和主动上报，关节读取结束时会关闭监测及上报。
+
+调平独立于相机外参，首次调平不用启动相机进程。先按[原项目说明](en/demo2_ball_bounce.md)验证仿真。确保六轴处于折叠零位（每轴 ±0.15 rad 内）、现场清空、仅此进程使用机械臂的 CAN 通道，本人手握急停。驱动会在交互确认前启动，退出路径可能回零。**准备好后才执行下方命令，并由现场操作者亲自输入确认。** 机械臂会缓慢到颠球位、调整拍面，结束时回到折叠位。异常立即停止。
 
 ```bash
 python real/goto_pose.py --backend real --target bounce --level-check
@@ -104,7 +114,7 @@ python tools/gemini.py calibrate
 
 在原版球拍中心固定一颗球。无需探针。安装了额外的 0.8 mm 贴片时给下方命令加 `--face-layer-mm 0.8`，裸拍默认为 0。自制手柄支架的球心几何不同，请使用 A 或先更新末端模型。
 
-**现场安全**　此命令会在你本人输入 `yes` 后独占 can0 读取六轴。程序不使能电机、不发运动指令、不操作第七轴，也不会在退出时回零。先停其他 CAN 进程，确保电机未使能、机械臂已可靠支撑并处于折叠零位（每轴 ±0.15 rad 内），现场清空、手握急停。无可靠支撑或无法安全摆位时使用 A。
+**现场安全**　此命令会在你本人输入 `yes` 后独占配置中的 CAN 通道读取六轴。程序不使能电机、不发运动指令、不操作第七轴，也不会在退出时回零。先停其他 CAN 进程，确保电机未使能、机械臂已可靠支撑并处于折叠零位（每轴 ±0.15 rad 内），现场清空、手握急停。无可靠支撑或无法安全摆位时使用 A。
 
 ```bash
 python tools/gemini.py calibrate --read-joints

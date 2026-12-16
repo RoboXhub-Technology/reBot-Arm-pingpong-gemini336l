@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""READ-ONLY live joint readout (motors are never enabled or commanded): to put the arm back to the zero pose by hand.
+"""Read joint angles without enabling motors or sending motion targets.
 
-    python real/read_joints.py          # Ctrl+C to quit
+Recent SDK versions also start temperature telemetry while connected.
+
+    python real/read_joints.py --check-sdk   # load SDK and configuration, no CAN connection
+    python real/read_joints.py               # Ctrl+C to quit
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 import time
 from contextlib import contextmanager
@@ -22,12 +26,21 @@ from drivers import _load_sdk_rebotarm_class  # noqa: E402
 from rebot_lab import spec  # noqa: E402
 
 TOL = 0.15  # rad, the zero-pose tolerance of goto_pose.py / balance_ball.py
+ARM_ONLY_YAML = ROOT / "real" / "config" / "rebotarm_rs_arm_only.yaml"
+
+
+def _configured_arm():
+    """Construct the SDK's six-axis configuration. Only connect() opens the bus."""
+    arm = _load_sdk_rebotarm_class(spec.SDK_ROOT)(str(ARM_ONLY_YAML))
+    if tuple(arm.joint_names) != spec.JOINT_NAMES or arm.has_gripper:
+        raise ValueError(f"Expected the six arm joints without a gripper in {ARM_ONLY_YAML}")
+    return arm
 
 
 @contextmanager
 def joint_reader():
     """Only read the six axis positions. No motor enables, targets, or homing on exit."""
-    r = _load_sdk_rebotarm_class(spec.SDK_ROOT)(str(ROOT / "real" / "config" / "rebotarm_rs_arm_only.yaml"))
+    r = _configured_arm()
 
     def read():
         q = []
@@ -40,7 +53,14 @@ def joint_reader():
 
     try:
         r.connect()
-        yield read
+        try:
+            yield read
+        finally:
+            # Recent SDKs start a telemetry thread during connect(). Stop it while CAN is
+            # still open. Full disconnect() would also send disable commands to the motors.
+            protection = getattr(r, "_protection", None)
+            if protection is not None:
+                protection.close()
     finally:
         for c in r._ctrl_map.values():
             try:
@@ -50,8 +70,14 @@ def joint_reader():
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-sdk", action="store_true", help="load SDK and arm YAML without connecting to CAN")
+    if parser.parse_args().check_sdk:
+        arm = _configured_arm()
+        print(f"SDK_OK channel={arm._channel} joints={len(arm.joint_names)} gripper={arm.has_gripper} (CAN not opened)")
+        return
     with joint_reader() as read:
-        print("read only: the motors stay disabled. Move the arm by hand until every joint shows OK. Ctrl+C to quit.")
+        print("Reading six joints without enabling motors. Ctrl+C to quit.")
         try:
             while True:
                 q = read()

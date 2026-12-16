@@ -18,6 +18,7 @@ Interface
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import sys
 import threading
@@ -163,17 +164,17 @@ class BaseDriver:
 
 # Real robot
 def _load_sdk_rebotarm_class(sdk_root: Path):
-    """Load RebotArm from the SDK *file* instead of the package.
-
-    `import reBotArm_control_py` also imports its kinematics/dynamics modules, which need Pinocchio.
-    The actuator module itself only needs motorbridge + numpy + pyyaml, so we load just that file.
-    """
-    path = sdk_root / "reBotArm_control_py" / "actuator" / "rebotarm.py"
-    mod_spec = importlib.util.spec_from_file_location("_rebotarm_sdk_actuator", path)
-    module = importlib.util.module_from_spec(mod_spec)
-    sys.modules[mod_spec.name] = module  # dataclasses need the module registered
-    mod_spec.loader.exec_module(module)
-    return module.RebotArm
+    """Keep actuator-relative imports without loading the SDK's Pinocchio-dependent root package."""
+    actuator = (sdk_root / "reBotArm_control_py" / "actuator").resolve()
+    if not (actuator / "rebotarm.py").is_file():
+        raise FileNotFoundError(actuator / "rebotarm.py")
+    # Give each checkout its own package so .temperature and other siblings come from the same SDK.
+    package = f"_rebotarm_actuator_{abs(hash(actuator))}"
+    if package not in sys.modules:
+        pkg_spec = importlib.machinery.ModuleSpec(package, loader=None, is_package=True)
+        pkg_spec.submodule_search_locations.append(str(actuator))
+        sys.modules[package] = importlib.util.module_from_spec(pkg_spec)
+    return importlib.import_module(".rebotarm", package).RebotArm
 
 
 class RealRebotDriver(BaseDriver):
@@ -233,7 +234,7 @@ class RealRebotDriver(BaseDriver):
                 q.append(np.nan)
         if bad:
             raise RuntimeError("motor(s) not answering: " + "; ".join(bad) + ". Check the motor power / e-stop / CAN "
-                               "cable; if the bus is stuck ('No buffer space'): sudo ip link set can0 down, then up again.")
+                               "cable and the CAN channel in the arm hardware configuration.")
         return np.array(q)
 
     def start(self) -> None:
