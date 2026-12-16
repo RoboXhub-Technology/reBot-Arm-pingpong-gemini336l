@@ -237,19 +237,34 @@ class RealRebotDriver(BaseDriver):
                                "cable and the CAN channel in the arm hardware configuration.")
         return np.array(q)
 
-    def start(self) -> None:
+    def start(self, *, zero_tol: float | None = None) -> None:
+        """Bounce deployment requires a verified folded arm before enabling any motor."""
         r = self.robot
+        if zero_tol is not None:
+            if not 0 < zero_tol <= 0.15:
+                raise ValueError("Invalid folded-pose tolerance")
+            if r.has_gripper or tuple(r.joint_names) != spec.JOINT_NAMES:
+                raise ValueError("Expected the six arm joints without a gripper")
+
+        def verify_start(q):
+            if q.shape != (spec.NUM_JOINTS,) or not np.isfinite(q).all():
+                raise RuntimeError("REFUSING: missing or invalid arm position before enable")
+            if zero_tol is not None and np.any(np.abs(q) > zero_tol):
+                raise RuntimeError(f"REFUSING: outside folded pose (±{zero_tol} rad): {np.round(q, 4)}. Motors not enabled.")
+
         r.connect()
         try:
             q_check = self.check_motors()
-        except RuntimeError:
+            verify_start(q_check)
+            print(f"[driver] all 6 motors answer, q = {np.round(q_check, 3)} rad")
+            r.arm.mode_mit()
+            if r.has_gripper:
+                r.gripper.mode_mit()
+            q0 = np.asarray(r.arm.get_positions(), dtype=float)[: spec.NUM_JOINTS]
+            verify_start(q0)
+        except BaseException:
             r.disconnect()
             raise
-        print(f"[driver] all 6 motors answer, q = {np.round(q_check, 3)} rad")
-        r.arm.mode_mit()
-        if r.has_gripper:
-            r.gripper.mode_mit()
-        q0 = np.asarray(r.arm.get_positions(), dtype=float)[: spec.NUM_JOINTS]
         lo, hi = spec.URDF_JOINT_LIMITS[:, 0] - 0.2, spec.URDF_JOINT_LIMITS[:, 1] + 0.2
         if np.any(q0 < lo) or np.any(q0 > hi):
             r.disconnect()
@@ -265,10 +280,14 @@ class RealRebotDriver(BaseDriver):
         self._vel.update(q0, self._t)
         if r.has_gripper:
             self._gripper_hold = np.asarray(r.gripper.get_positions(), dtype=float)
-        r.enable_all()
-        r.start_control_loop(self._loop, rate=self.loop_hz)
-        self._started = True
-        self._next_tick = time.perf_counter()
+        try:
+            r.enable_all()
+            r.start_control_loop(self._loop, rate=self.loop_hz)
+            self._next_tick = time.perf_counter()
+            self._started = True
+        except BaseException:
+            self._disable()
+            raise
 
     def _loop(self, r, dt: float) -> None:  # SDK background thread
         with self._lock:
@@ -355,18 +374,26 @@ class RealRebotDriver(BaseDriver):
                             marks=np.array(sorted((marks or {}).items(), key=lambda kv: kv[1]), dtype=object),
                             kp=self.kp, kd=self.kd, fric_scale=self.fric_scale)
 
-    def shutdown(self) -> None:
+    def _disable(self) -> None:
+        try:
+            self.robot.stop_control_loop()
+        finally:
+            try:
+                self.robot.disable_all()
+            finally:
+                self._started = False
+                self.robot.disconnect()
+        print(f"[driver] disabled. loop overruns={self.overruns} bad readings={self.glitches}")
+
+    def shutdown(self, *, fold: bool = True) -> None:
         if not self._started:
             return
         try:
-            print("[driver] moving to the folded rest pose ...")
-            self.ramp_to(spec.REST_JOINT_POS, max_vel=0.3)
+            if fold:
+                print("[driver] moving to the folded rest pose ...")
+                self.ramp_to(spec.REST_JOINT_POS, max_vel=0.3)
         finally:
-            self.robot.stop_control_loop()
-            self.robot.disable_all()
-            self.robot.disconnect()
-            self._started = False
-            print(f"[driver] disabled. loop overruns={self.overruns} bad readings={self.glitches}")
+            self._disable()
 
 
 # MuJoCo stand-in

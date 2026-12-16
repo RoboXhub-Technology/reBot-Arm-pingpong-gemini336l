@@ -860,7 +860,8 @@ def main() -> None:
             return True
         try:
             return input(f"{prompt} [type yes] ").strip().lower() == "yes"
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
             return False
 
     sim = None
@@ -893,6 +894,9 @@ def main() -> None:
     else:
         from drivers import RealRebotDriver
 
+        if not ask("Check the folded pose, enable six motors and move slowly (0.3 rad/s) to bounce home? "
+                   "Keep the whole path clear and a hand on the emergency stop."):
+            return
         arm = RealRebotDriver(hw_yaml=str(bb.ARM_ONLY_YAML), max_joint_speed=a.max_joint_speed)
         arm.fric_scale = a.friction_ff
         src, now_fn = bb.VisionUDP(a.udp_port), time.time
@@ -903,15 +907,21 @@ def main() -> None:
     log = csv.writer(flog)
     log.writerow(["t", "shadow", *[f"q{i}" for i in range(1, 7)], *[f"target{i}" for i in range(1, 7)],
                   "bx", "by", "bz", "bvx", "bvy", "bvz", *[f"raw{i}" for i in range(1, 7)]])
-    arm.start()
+    moving = reached_home = False
     try:
+        if a.backend == "real":
+            arm.start(zero_tol=a.zero_tol)
+        else:
+            arm.start()
         _, q0, _ = arm.state()
-        if a.backend == "real" and np.any(np.abs(q0) > a.zero_tol):
+        if a.backend == "real" and (not np.isfinite(q0).all() or np.any(np.abs(q0) > a.zero_tol)):
             print(f"REFUSING: the arm is not at the zero pose (|q| > {a.zero_tol} rad). Put it back and run again.")
             return
-        if not ask("move slowly (0.3 rad/s) to the bounce home pose? Keep a hand on the emergency stop."):
+        if sim is not None and not ask("move slowly (0.3 rad/s) to the bounce home pose?"):
             return
+        moving = True
         arm.ramp_to(HOME, max_vel=0.3)
+        reached_home = True
         # calibration moves: smooth playback; the bounce itself: --servo
         bb.apply_servo(arm, False, spec.MIT_KD, smooth=True)
         # ---- calibration (camera -> base, leveling)
@@ -1052,6 +1062,16 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nCtrl+C")
     finally:
+        # A cancelled or rejected start must never unfold the arm. If interrupted
+        # during deployment, fold directly from the last command, not via HOME.
+        if a.backend == "real":
+            try:
+                if reached_home:
+                    arm.ramp_to(HOME, max_vel=0.3)
+            finally:
+                arm.shutdown(fold=moving)
+        else:
+            arm.shutdown()
         if sim is not None and a.sim_err_log is not None and "bouncer" in locals() and bouncer.log_err:
             np.save(a.sim_err_log, np.array(bouncer.log_err))
         flog.close()
@@ -1060,12 +1080,6 @@ def main() -> None:
         if "flog_relay" in locals():
             flog_relay.close()
         print("log:", log_path)
-        if a.backend == "real":
-            try:
-                arm.ramp_to(HOME, max_vel=0.3)
-            except Exception:  # noqa: BLE001
-                pass
-        arm.shutdown()
 
 
 if __name__ == "__main__":
