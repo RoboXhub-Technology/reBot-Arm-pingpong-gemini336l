@@ -91,23 +91,71 @@ def stereo_geometry(left, right, size, rectified):
     return K, B, maps
 
 
+DEFAULTS = dict(width=640, height=480, fps=90, exposure=1000, gain=64, laser="on")
+
+
 def add_camera_args(parser):
-    parser.add_argument("--width", type=int, default=640)
-    parser.add_argument("--height", type=int, default=480)
-    parser.add_argument("--fps", type=int, default=90)
-    parser.add_argument("--exposure", type=int, default=1000, help="manual IR exposure (device units)")
-    parser.add_argument("--gain", type=int, help="manual IR gain (default: retain current device gain)")
+    parser.add_argument("--width", type=int)
+    parser.add_argument("--height", type=int)
+    parser.add_argument("--fps", type=int)
+    parser.add_argument("--exposure", type=int, help="manual IR exposure (device units)")
+    parser.add_argument("--gain", type=int, help="manual IR gain")
+    parser.add_argument("--laser", choices=("on", "off"), help="Gemini IR projector (check/learn: on, otherwise saved)")
     parser.add_argument("--latency-ms", type=float, help="only for devices without reliable global time: measured "
                         "minimum capture→receive latency, for explicitly estimating host time from the device clock")
+
+
+def camera_settings(args, saved=None):
+    """Resolve unset Gemini options before opening a camera. Reject accidental overrides."""
+    for key, default in DEFAULTS.items():
+        value = default if saved is None else saved[key]
+        if key == "laser" and saved is not None:
+            if not isinstance(value, bool):
+                raise ValueError("Unknown saved laser state. Repeat python tools/gemini.py learn --laser on --gray 20 128.")
+            value = "on" if value else "off"
+        requested = getattr(args, key, None)
+        if requested is None:
+            setattr(args, key, value)
+        elif saved is not None and requested != value:
+            raise ValueError(f"--{key} {requested} conflicts with ball.json ({value}). Repeat learn and calibrate.")
+
+
+def _laser(stack, device, sdk, enabled):
+    """Prefer the 336L integer switch. Preserve the original mode, including Auto (2)."""
+    perm = sdk.OBPermissionType
+    for name, kind in (("LASER_CONTROL_INT", "int"), ("LASER_BOOL", "bool")):
+        key = getattr(sdk.OBPropertyID, "OB_PROP_" + name, None)
+        if key is None or not device.is_property_supported(key, perm.PERMISSION_READ):
+            continue
+        get = getattr(device, f"get_{kind}_property")
+        old = get(key)
+        wanted = int(enabled) if kind == "int" else enabled
+        if old != wanted and not device.is_property_supported(key, perm.PERMISSION_WRITE):
+            continue
+
+        def verify(value):
+            actual = get(key)
+            if actual != value:
+                raise RuntimeError(f"{name}: expected {value}, read back {actual}. Check laser settings in Viewer.")
+
+        if old != wanted:
+            put = getattr(device, f"set_{kind}_property")
+
+            def change(value):
+                put(key, value)
+                time.sleep(.12)
+                verify(value)
+
+            stack.callback(change, old)
+            change(wanted)
+        return name, lambda: verify(wanted)
+    raise RuntimeError("Cannot set and verify Gemini laser. Check LASER_CONTROL_INT / LASER_BOOL in SDK and firmware.")
 
 
 def _change(stack, device, sdk, name, kind, value):
     """Change supported settings only for this session. Never silently fall back to auto exposure."""
     key = getattr(sdk.OBPropertyID, 'OB_PROP_' + name)
     if not device.is_property_supported(key, sdk.OBPermissionType.PERMISSION_READ):
-        if name == "LASER_BOOL":
-            print("Laser control unavailable. Verify the IR image in Orbbec Viewer.")
-            return None
         raise RuntimeError(f"Camera does not expose {name}. Check firmware and SDK.")
     get, set_ = getattr(device, f"get_{kind}_property"), getattr(device, f"set_{kind}_property")
     old = get(key)
@@ -116,8 +164,8 @@ def _change(stack, device, sdk, name, kind, value):
             bounds = device.get_int_property_range(key)
             if not bounds.min <= value <= bounds.max:
                 raise ValueError(f"{name}={value} outside [{bounds.min}, {bounds.max}]")
-        set_(key, value)
         stack.callback(set_, key, old)
+        set_(key, value)
         if get(key) != value:
             raise RuntimeError(f"Device did not apply {name}={value}")
     return get(key)
@@ -127,6 +175,7 @@ class Gemini:
     """A pair has the same interface as IrPair.grab(): (host seconds, frame, left Y8, right Y8)."""
 
     def __init__(self, args):
+        camera_settings(args)
         try:
             import pyorbbecsdk as sdk
         except ImportError as error:
@@ -174,10 +223,13 @@ class Gemini:
             raise ValueError("--latency-ms must be between 0 and 100")
         self.pipe.start(cfg)
         self.stack.callback(self.pipe.stop)
-        laser = _change(self.stack, dev, sdk, "LASER_BOOL", "bool", False)
         _change(self.stack, dev, sdk, "IR_AUTO_EXPOSURE_BOOL", "bool", False)
         exposure = _change(self.stack, dev, sdk, "IR_EXPOSURE_INT", "int", a.exposure)
         gain = _change(self.stack, dev, sdk, "IR_GAIN_INT", "int", a.gain)
+        laser = a.laser == "on"
+        switch, verify_laser = _laser(self.stack, dev, sdk, laser)
+        self.laser_key = getattr(getattr(sdk, "OBFrameMetadataType", None), "LASER_STATUS", None)
+        self.laser_status = None
         flag = sdk.OBPropertyID.OB_PROP_IR_RECTIFY_BOOL
         rect = dev.get_bool_property(flag) if dev.is_property_supported(flag, sdk.OBPermissionType.PERMISSION_READ) else None
         self.matrix, self.B, self.maps = stereo_geometry(*streams, (a.width, a.height), rect)
@@ -195,8 +247,16 @@ class Gemini:
         if self.latency is not None:
             self.offset = min(offsets) - self.latency * 1e-3
         self.grab(timeout=5)
+        verify_laser()
+        props = sdk.OBPropertyID
+        if (dev.get_bool_property(props.OB_PROP_IR_AUTO_EXPOSURE_BOOL)
+                or dev.get_int_property(props.OB_PROP_IR_EXPOSURE_INT) != exposure
+                or dev.get_int_property(props.OB_PROP_IR_GAIN_INT) != gain):
+            raise RuntimeError("IR exposure/gain changed after laser setup. Check the device settings.")
+        status = self.laser_status if self.laser_status is not None else "unavailable (property verified)"
         print(f"{name} {a.width}x{a.height}@{a.fps} Y8, baseline {self.B*1000:.2f} mm, "
-              f"exposure {exposure}, gain {gain}, clock {self.domain}, rectification {self.profile['rectification']}")
+              f"exposure {exposure}, gain {gain}, clock {self.domain}, rectification {self.profile['rectification']}, "
+              f"laser {a.laser} ({switch}), LASER_STATUS={status}")
 
     def _pair(self):
         deadline = time.monotonic() + 2
@@ -220,6 +280,10 @@ class Gemini:
                 continue
             self.last_hw, self.last_t = hw, stamp
             self.skew_us = abs(hw - r.get_timestamp_us())
+            if self.laser_key is not None and l.has_metadata(self.laser_key):
+                self.laser_status = int(l.get_metadata_value(self.laser_key))
+                if self.laser_status != int(self.profile["laser"]):
+                    raise RuntimeError(f"Unexpected LASER_STATUS={self.laser_status}. Check Gemini projector.")
             frames = [np.frombuffer(f.get_data(), np.uint8).reshape(self.shape) for f in (l, r)]
             if self.maps is not None:
                 frames = [cv2.remap(im, *m, cv2.INTER_LINEAR) for im, m in zip(frames, self.maps)]

@@ -45,7 +45,7 @@ from drop_analysis import COLUMN_HALF, COLUMN_Z, column, in_column  # noqa: E402
 # lob rally (real/deploy_return.py): the corridor from the player to the paddle, robot base frame (m)
 RETURN_BOX = ((0.25, 1.15), (-0.45, 0.65), (0.05, 1.30))  # player at 1.0-1.4 m: their hand / racket stays out
 from two_camera_capture import GrayFinder, changed  # noqa: E402  (same ball rule)
-from rebot_lab.perception.orbbec import Gemini, add_camera_args, match, stereo  # noqa: E402
+from rebot_lab.perception.orbbec import Gemini, add_camera_args, camera_settings, match, stereo  # noqa: E402
 import gemini_calibration as gc  # noqa: E402
 
 CAL = ROOT / "logs" / "calib" / "cams_to_base.json"
@@ -287,13 +287,15 @@ class IrPair:
 def live(a, cal: dict, box: dict) -> None:
     with ExitStack() as stack:
         if a.camera == "gemini":
-            if a.gain is None:
-                a.gain = box["profile"]["gain"]
+            camera_settings(a, box["profile"])
+            if a.fps != 90 and not a.no_udp:
+                raise ValueError("Gemini bounce requires 90 fps. Use --no-udp for other profiles.")
             cam = stack.enter_context(closing(Gemini(a)))
             loc = gemini_locator(cal, box, cam.profile)
             Kir = cam.matrix
         else:
-            cam = stack.enter_context(closing(IrPair(a.exposure, 80 if a.gain is None else a.gain)))
+            cam = stack.enter_context(closing(IrPair(1000 if a.exposure is None else a.exposure,
+                                                     80 if a.gain is None else a.gain)))
             K = cam.K
             loc = IrBallLocator(cal, box, K.fx, K.fy, K.ppx, K.ppy, cam.B, volume=a.volume)
             Kir = np.array([[K.fx, 0, K.ppx], [0, K.fy, K.ppy], [0, 0, 1.0]])
@@ -507,11 +509,11 @@ def main() -> None:
         if a.replay:
             replay_gemini(a.replay)
             return
-        if a.fps != 90 and not a.no_udp:
-            ap.error("Gemini bounce requires 90 fps. Use --no-udp for other profiles.")
         a.box_src = "logs/gemini/ball.json"
         live(a, gc.read(gc.DATA / "calibration.json"), gc.read(gc.DATA / "ball.json"))
         return
+    if a.laser is not None:
+        ap.error("--laser requires --camera gemini")
     if not CAL.exists():
         raise SystemExit("没有外参标定 logs/calib/cams_to_base.json：先运行 real/calibrate_cams.py")
     cal = json.loads(CAL.read_text())

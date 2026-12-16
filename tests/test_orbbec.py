@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source"))
-from rebot_lab.perception.orbbec import Gemini, stereo_geometry
+from rebot_lab.perception.orbbec import Gemini, camera_settings, stereo_geometry
 
 
 def video_profile(translation=-95., fx=400):
@@ -35,15 +35,16 @@ def fake_sdk():
               start=Mock(), stop=Mock(), wait_for_frames=Mock())
     sdk = NS(Pipeline=lambda: pipe, Config=Mock(), OBSensorType=NS(LEFT_IR_SENSOR=1, RIGHT_IR_SENSOR=2),
              OBFormat=NS(Y8="Y8"), OBFrameAggregateOutputMode=NS(FULL_FRAME_REQUIRE=1),
-             OBPropertyID=NS(**dict(zip(keys, settings))), OBPermissionType=NS(PERMISSION_READ=1))
+             OBPropertyID=NS(**dict(zip(keys, settings))), OBPermissionType=NS(PERMISSION_READ=1, PERMISSION_WRITE=2))
     return sdk, pipe, settings
 
 
-def pair(index, skew=0, delay=.012):
+def pair(index, skew=0, delay=.012, laser=None):
     def frame(right):
         return NS(get_timestamp_us=lambda: index * 11111 + (skew if right else 0),
                   get_global_timestamp_us=lambda: round((100 - delay) * 1e6),
-                  get_index=lambda: index, get_data=lambda: np.full(640*480, 2 if right else 1, np.uint8))
+                  get_index=lambda: index, get_data=lambda: np.full(640*480, 2 if right else 1, np.uint8),
+                  has_metadata=lambda k: laser is not None, get_metadata_value=lambda k: laser)
     return NS(get_left_ir_frame=lambda: frame(False), get_right_ir_frame=lambda: frame(True))
 
 
@@ -59,7 +60,9 @@ class TestOrbbec(unittest.TestCase):
             self.addCleanup(change.stop)
 
     def test_global_frames_and_cleanup(self):
+        self.a.laser = "off"  # Boolean-only firmware
         cam = Gemini(self.a)
+        self.assertIs(cam.profile["laser"], False)
         self.assertEqual(cam.profile["baseline_m"], .095)
         self.assertEqual(list(self.settings.values()), [False, False, 1000, 30, True])
         self.pipe.enable_frame_sync.assert_called_once()
@@ -79,6 +82,58 @@ class TestOrbbec(unittest.TestCase):
         cam.close()
         self.pipe.stop.assert_called_once()
         self.assertEqual(self.settings, self.original)
+
+    def test_default_integer_control_and_auto_restore(self):
+        self.sdk.OBPropertyID.OB_PROP_LASER_CONTROL_INT = 5
+        self.settings[5] = 2
+        self.sdk.OBFrameMetadataType = NS(LASER_STATUS=30)
+        self.pipe.wait_for_frames.side_effect = [pair(i, laser=1) for i in range(1, 37)] + [pair(37, delay=.009, laser=0)]
+        self.a.gain = None
+        cam = Gemini(self.a)
+        self.assertEqual(self.settings[5], 1)
+        self.assertIs(cam.profile["laser"], True)
+        self.assertEqual(cam.profile["gain"], 64)
+        self.assertEqual(cam.laser_status, 1)
+        with self.assertRaisesRegex(RuntimeError, "LASER_STATUS"):
+            cam.grab()
+        cam.close()
+        self.assertEqual(self.settings, {**self.original, 5: 2})
+
+    def test_laser_frame_mismatch_at_start_cleans_up(self):
+        self.sdk.OBFrameMetadataType = NS(LASER_STATUS=30)
+        self.pipe.wait_for_frames.side_effect = [pair(i, laser=0) for i in range(1, 37)]
+        with self.assertRaisesRegex(RuntimeError, "LASER_STATUS"):
+            Gemini(self.a)
+        self.pipe.stop.assert_called_once()
+        self.assertEqual(self.settings, self.original)
+
+    def test_integer_property_refused(self):
+        self.sdk.OBPropertyID.OB_PROP_LASER_CONTROL_INT = 5
+        self.settings[5] = 2
+        dev = self.pipe.get_device()
+        dev.set_int_property = lambda k, v: None if k == 5 else self.settings.__setitem__(k, v)
+        with self.assertRaisesRegex(RuntimeError, "read back"):
+            Gemini(self.a)
+        self.pipe.stop.assert_called_once()
+        self.assertEqual(self.settings, {**self.original, 5: 2})
+
+    def test_unsupported_laser_is_not_silently_accepted(self):
+        self.pipe.get_device().is_property_supported = lambda k, p: k != 0
+        with self.assertRaisesRegex(RuntimeError, "LASER_CONTROL_INT"):
+            Gemini(self.a)
+        self.pipe.stop.assert_called_once()
+        self.assertEqual(self.settings, self.original)
+
+    def test_inherit_camera_settings_or_reject_before_start(self):
+        profile = dict(width=640, height=360, fps=60, exposure=800, gain=48, laser=False)
+        opts = NS()
+        camera_settings(opts, profile)
+        self.assertEqual(vars(opts), dict(profile, laser="off"))
+        for k, value in (("gain", 64), ("exposure", 1000), ("laser", "on"), ("fps", 90)):
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                camera_settings(NS(**{k: value}), profile)
+        with self.assertRaisesRegex(ValueError, "Unknown saved laser"):
+            camera_settings(NS(), dict(profile, laser=None))
 
     def test_device_clock_fallback_only_when_explicit(self):
         self.pipe.get_device().is_global_timestamp_supported = lambda: False

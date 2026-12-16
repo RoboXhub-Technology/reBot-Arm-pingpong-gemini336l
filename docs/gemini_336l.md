@@ -2,12 +2,26 @@
 
 适用于 B601-RS、仓库原版打印球拍、直径 40 mm 的球和 Jetson Ubuntu ARM64。此路径使用同一台 336L 的左右红外流，不需要顶部 USB 相机、腕部相机、探针、RGB 或深度图。支持颠球，平衡和回球仍走原流程。已通过离线测试，尚需现场确认相机模式、视野、时延与定位精度。
 
+## 已安装环境的快速更新
+
+在 Jetson 关闭 Viewer 及其他相机程序。下列步骤不访问 CAN，最后两步先后使用相机。
+
+```bash
+cd ~/ws/reBot-Arm-pingpong-gemini336l
+git pull --ff-only
+source .venv-gemini/bin/activate
+python tools/gemini.py check --laser on --exposure 1000 --gain 64 --seconds 60
+python tools/gemini.py learn --laser on --exposure 1000 --gain 64 --gray 20 128
+```
+
+先确认采集稳定，再执行认球。随后按第 3 节调平、第 4 节标定、第 5 节检查定位。随时可用 `python tools/gemini.py status` 检查本地认球、调平和外参文件，无需连接任何设备。旧版 `ball.json` 中激光状态为 `null` 时请重新认球。旧外参也需要在明确激光状态后重新采集。
+
 ## 1. 安装和离线自检
 
 在项目根目录执行。建议给相机新建独立环境，你原来的机械臂环境可以保持不变，两个进程通过本机 UDP 通信。
 
 ```bash
-cd ~/ws/rebot-b601-pingpong
+cd ~/ws/reBot-Arm-pingpong-gemini336l
 python3.10 -m venv .venv-gemini
 source .venv-gemini/bin/activate
 python -m pip install --upgrade pip
@@ -30,23 +44,47 @@ python "$(python -c 'import os, pyorbbecsdk as ob; print(os.path.dirname(ob.__fi
 先把相机固定在拍面侧方约 0.6–1.0 m，水平横置，让球的升降主要表现为图像上下移动。左右眼均需看到拍面以下 5 cm 到上方 70 cm 的球。注意手臂、灯和反光物的遮挡，绿色 PLA 的可用性要看红外图中球和拍面的对比度。
 
 ```bash
-python tools/gemini.py check --seconds 10 --show
+python tools/gemini.py check --laser on --seconds 10 --show
+python tools/gemini.py check --laser on --seconds 60
 ```
 
 纯 SSH 环境去掉 `--show`。预览左、右并排，水平线帮助检查球心是否在相同行。先不显示窗口再测一次性能。默认请求双路 Y8、640×480、90 fps，枚举设备实际支持的模式，按设备内外参计算基线并按需校正。请使用 USB 3 直连。若未列出该模式，先检查固件、USB 链路和 SDK。低帧率模式只能用来诊断。详见 [Gemini 330 系列规格书](https://www.orbbec.com/wp-content/uploads/2025/06/Gemini-330-series-Datasheet-V1.6.pdf)。
 
-- 确认相机型号、实际帧率、约 95 mm 基线和左右图像。检查无激光散斑、球无明显拖影、左右高度接近、无持续丢帧。若 SDK 不支持开关激光，程序会提示在 Viewer 检查。
-- 采用固定红外曝光，默认设备值 1000。需要时给每步传相同的 `--exposure` 和 `--gain`。如省略增益，学习时读取设备当前值，后续自动使用记录值。退出时恢复本次修改过的曝光、增益和激光设置。
+- 确认相机型号、实际帧率、约 95 mm 基线和左右图像。检查球无明显拖影、左右高度接近、无持续丢帧。预览会增加延迟，测吞吐时去掉 `--show`。
+- `check` 和 `learn` 默认固定曝光 1000、增益 64、`--laser on`。同一静止白球在这组设置和灰度 20–128 下的现场对照为开 30/30 帧、关 4/30 和 3/30 帧。这个结果只代表当时的照明和位置。可用 `--laser off` 做其他光照下的对照。不要直视投射器。
+- 优先用 `LASER_CONTROL_INT`，其次用 `LASER_BOOL`。启动日志应显示 `laser on`，左红外帧提供元数据时还应显示 `LASER_STATUS=1`。没有元数据时仅核验设备属性。无法确认开关、属性回读不符或帧状态不符时停止。正常退出、Ctrl+C 或异常退出时尝试恢复原设置，包括原有的自动激光模式。
+- 标定、录制和实时追踪会从 `logs/gemini/ball.json` 继承分辨率、帧率、曝光、增益及激光开关。无需重复传参，显式指定不一致的值会报错。保存的是实际设备的内参和基线。
 - 优先用 SDK 全局微秒时间戳与主机时间对齐。左右时差超过 1 ms、时间倒退、未来帧或过期 150 ms 的帧会被拒收。只有独立实测了最小采集到接收延迟，才可用 `--latency-ms` 指定该值，按设备时钟估算时间。估算结果无法独立验证自身的绝对时延，切勿猜数。
 - 检查目标为稳定 90 fps、无丢帧。处理耗时与发送延迟在第 5 步看，`check` 只统计取图延迟。
 
-## 3. 学习自己的球
+## 3. 认球和拍面调平
+
+### 3.1 白球灰度学习（只用相机）
 
 ```bash
-python tools/gemini.py learn
+python tools/gemini.py learn --gray 20 128
 ```
 
-按提示拍空场，再在预计颠球位置附近的静止支撑物上放一颗球。两次只改变球，手离开视野。可在机械臂断开时完成。检查 `logs/gemini/<时间>/empty.png`、`ball.png` 和左右两眼的亮度对比。识别到唯一合理双目球后才写入 `logs/gemini/ball.json`。如果找不到球，先处理背景反光、球的阴影和曝光。
+将哑光支撑物放在预计颠球区域，尽量接近拍面高度。先保留支撑物拍无球画面，再放一颗静止白球，两次都移开手。认球时球可以在桌面支撑物上。不要遮住轮廓。左右眼使用同一 Y8 灰度区间，半径分别从差分图学习。省略 `--gray` 会逐眼自动选灰度区间。加 `--dry-run` 可试采，不替换认球参数。
+
+检查 `logs/gemini/<时间>/empty.png`、`ball.png` 和终端输出。双目匹配数应为 `0 1 1`（空场、有球原图、有球差分），且双目结果须命中两眼的差分球心。还会用 11 对原始帧执行与外参采点相同的静止球检查。通过后更新 `logs/gemini/ball.json`，旧文件备份在本次采集目录的 `ball.previous.json`。失败时旧文件保留，不能当作本次通过。若有误检，检查反光、阴影、遮挡和光照。
+
+### 3.2 拍面调平（真机会移动）
+
+在装好机械臂 SDK 的环境中，从同一个项目根目录操作。调平独立于相机外参，首次调平不用启动相机进程。先按[原项目说明](en/demo2_ball_bounce.md)验证仿真。确保六轴处于折叠零位（每轴 ±0.15 rad 内）、现场清空、仅此进程使用 can0，本人手握急停。驱动会在交互确认前启动，退出路径可能回零。**准备好后才执行下方命令，并由现场操作者亲自输入确认。** 机械臂会缓慢到颠球位、调整拍面，结束时回到折叠位。异常立即停止。
+
+```bash
+python real/goto_pose.py --backend real --target bounce --level-check
+```
+
+等姿态稳定后用未粘住的球观察滚动。手离开运动范围后再调节。向前、后、左、右滚分别按 `w/s/a/d`，每步 0.2°，方向键每步 1°。球在拍心能自然停住后取走球，清空运动范围，再按 `q` 保存并返回。待脚本退出后再运行下列离线命令。核对最新的 `level_check_*.json` 确为本次真机结果，按提示确认写入。
+
+```bash
+python tools/apply_level_check.py
+python tools/gemini.py status
+```
+
+`logs/bounce/camera_to_base.json` 中的 `level_offset_deg` 是关节偏移。Gemini 的外参另存于 `logs/gemini/calibration.json`。两个 Python 环境要能看到同一个项目下的 `logs/`。
 
 ## 4. 标定左红外相机相对机械臂底座的位姿
 
@@ -62,7 +100,7 @@ python tools/gemini.py calibrate
 
 ### B. 原版打印球拍和六轴只读角度
 
-先在原机械臂环境按[拍面调平文档](en/03_calibration.md)完成调平，确认有 `logs/bounce/camera_to_base.json` 及 `level_offset_deg`。调平涉及真机运动，见下面的安全提示。只读采点还需按照原项目安装 `external/reBotArm_control_py`，并在相机环境安装 `pyyaml` 和 `motorbridge>=0.4.9`。
+完成第 3.2 节调平后切回 `source .venv-gemini/bin/activate`。只读采点还需按照原项目安装 `external/reBotArm_control_py`。用 `python tools/gemini.py status` 查看当前环境里的 SDK 文件和依赖版本。如果缺少依赖或版本过低，执行 `python -m pip install pyyaml "motorbridge>=0.4.9"`。这项检查只读取磁盘上的安装信息，不测试 CAN 通信。
 
 在原版球拍中心固定一颗球。无需探针。安装了额外的 0.8 mm 贴片时给下方命令加 `--face-layer-mm 0.8`，裸拍默认为 0。自制手柄支架的球心几何不同，请使用 A 或先更新末端模型。
 
@@ -112,7 +150,7 @@ python tools/ball_stream.py --camera gemini --show
 
 ## 何时重做
 
-- 换球或换光源后重新学习并验证。切换曝光、增益、分辨率、帧率、固件或设备后，重新学习和标定。
+- 换球或换光源后重新学习并验证。切换激光、曝光、增益、分辨率、帧率、固件或设备后，重新学习和标定。新采集的外参会记录认球区间和参考半径，和当前文件不一致时请重新标定。
 - 改变相机或底座位置后重做学习和标定。程序会核对设备参数，并尝试用背景检测移位，无法识别所有场景变化。
 - 断电后检查调平。更换球拍、TCP 底座或重设关节零点后重新调平。使用 B 时如果调平值改变，须重做外参。
 - 原 D435i 入口仍为 `python tools/ball_stream.py`，其标定和录制文件与 Gemini 分开。

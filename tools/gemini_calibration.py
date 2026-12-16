@@ -10,7 +10,7 @@ from drop_analysis import COLUMN_Z
 from rebot_lab import spec
 from rebot_lab.perception.orbbec import check_profile, match, stereo
 from rebot_lab.urdf_fk import UrdfChain
-from two_camera_capture import GrayFinder, changed, reference
+from two_camera_capture import GrayFinder, changed, locate_ball, reference
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "logs" / "gemini"
@@ -59,19 +59,63 @@ def candidates(finder, image, empty=None):
     return [(b["u"], b["v"], b["rs"]) for b in finder.candidates(mask, ellipse_center=True)]
 
 
-def learn(profile, empty, ball):
-    boxes = []
+def fit_ball(camera, empty, ball, gray=None):
+    """The difference supplies the reference centres. Calibration must also work without it."""
+    if gray is not None and not 0 <= gray[0] < gray[1] <= 255:
+        raise ValueError("灰度范围应满足 0 <= LO < HI <= 255")
+    finders, refs = [], []
     for side, bg, im in zip(("left", "right"), empty, ball):
-        info, finder = reference(side, bg, im, "orange", (3., 40.))  # gray path ignores colour
-        if not info or not info.get("on_ball") or not 3 <= info["r"] <= 40:
+        if gray is None:
+            info, finder = reference(side, bg, im, "orange", (3., 40.))  # IR ignores colour
+            if not info or "box" not in info:
+                raise ValueError(f"{side}: no usable gray window. Check lighting or specify --gray LO HI.")
+        else:
+            info = locate_ball(bg, im)
+        if not info or not 3 <= info["r"] <= 40:
             raise ValueError(f"{side}: cannot isolate the ball. Check contrast, lighting and empty scene.")
-        boxes.append(finder.box())
+        refs.append(np.array([info["u"], info["v"]]))
+        if gray is not None:
+            lo, hi = gray
+            finder = GrayFinder(lo, hi, r_ref=info["r"])
+            px = im[info["sel"] > 0]
+            keep = np.mean((px >= lo) & (px <= hi)) if px.size else 0.
+            print(f"[{side}] 球心 {refs[-1].round(1)} px，半径 {info['r']:.2f} px，"
+                  f"灰度 {lo}..{hi} 保留 {keep:.1%}，空场单眼候选 {len(finder.candidates(finder.mask(bg)))}")
+            if keep < .75:
+                raise ValueError(f"{side}: 灰度范围保留的球内像素不足 75%，请检查光照和 --gray。")
+        finders.append(finder)
+
+    def hits(pair, background=(None, None)):
+        left, right = [candidates(f, im, bg) for f, im, bg in zip(finders, pair, background)]
+        return [(l, r, pc) for l in left for r in right for pc, *_ in match(camera, [l], [r])]
+
+    results = hits(empty), hits(ball), hits(ball, empty)
+    counts = [len(x) for x in results]
+    print("双目匹配数（空场 / 有球原图 / 有球差分）", *counts)
+    if counts != [0, 1, 1]:
+        raise ValueError("需要空场无双目误检，有球原图和差分图各一个球。检查反光、遮挡或 --gray。")
+    for hit in (results[1][0], results[2][0]):
+        for pos, ref, finder in zip(hit[:2], refs, finders):
+            if np.linalg.norm(pos[:2] - ref) >= max(4., .5 * finder.r_ref):
+                raise ValueError("双目匹配偏离差分球心，请保持背景不动并移开手。")
+    raw, diff = results[1][0][2], results[2][0][2]
+    shift = np.linalg.norm(raw - diff) * 1000
+    print(f"原图与差分图球心相差 {shift:.2f} mm")
+    if shift > 4:
+        raise ValueError("球心偏差超过 4 mm，请让球的轮廓远离亮斑和遮挡。")
+    return finders, diff
+
+
+def learn(profile, empty, ball, gray=None, pairs=None):
     camera = stereo(profile)
-    points = list(match(camera, *(candidates(GrayFinder(**box), im, bg)
-                                  for box, im, bg in zip(boxes, ball, empty))))
-    if len(points) != 1:
-        raise ValueError(f"Expected one stereo ball, got {len(points)}. Check IR alignment and background.")
-    return {"profile": profile, "boxes": boxes, "sample_camera_m": points[0][0].tolist()}
+    finders, xyz = fit_ball(camera, empty, ball, gray)
+    if pairs is not None:
+        center = measure(camera, finders, pairs)
+        delta = np.linalg.norm(center - xyz) * 1000
+        print(f"{len(pairs)} 对原始帧通过静止球检查，多帧中心与差分球心相差 {delta:.2f} mm。")
+        if delta > 4:
+            raise ValueError("多帧位置与差分样本不一致，请检查球是否静止、是否有其他亮块。")
+    return dict(profile=profile, boxes=[f.box() for f in finders], sample_camera_m=xyz.tolist())
 
 
 def measure(camera, finders, pairs):
@@ -124,22 +168,28 @@ def solve(samples):
                 home_m=home_center().tolist(), passed=True)
 
 
+def validate_appearance(appearance, profile):
+    check_profile(appearance["profile"], profile)
+    if len(appearance["boxes"]) != 2:
+        raise ValueError("Need separate left and right ball parameters")
+    for box in appearance["boxes"]:
+        if not (0 <= box["g_lo"] < box["g_hi"] <= 255 and 3 <= box["r_ref"] <= 40):
+            raise ValueError("Invalid IR ball parameters. Repeat learn.")
+
+
 def validate(cal, appearance, profile, live=True):
     if cal.get("passed") is not True:
         raise ValueError("Missing accepted Gemini calibration")
     check_profile(cal["profile"], profile)
-    check_profile(appearance["profile"], profile)
-    if live and "level_deg" in cal and not np.allclose(cal["level_deg"], level_deg(), atol=1e-5):
+    validate_appearance(appearance, profile)
+    if "boxes" in cal and cal["boxes"] != appearance["boxes"]:
+        raise ValueError("Ball parameters changed since sampling. Recalibrate Gemini with the current ball.json.")
+    if live and "level_deg" in cal and (not LEVEL.is_file() or not np.allclose(cal["level_deg"], level_deg(), atol=1e-5)):
         raise ValueError("Joint leveling changed since FK calibration. Recalibrate Gemini.")
     fit = solve(cal)
     for field in ("R_cam_from_base", "t_cam_from_base", "home_m"):
         if not np.allclose(fit[field], cal[field], atol=1e-7):
             raise ValueError(f"Gemini calibration mismatch: {field}")
-    for box in appearance["boxes"]:
-        if not (0 <= box["g_lo"] < box["g_hi"] <= 255 and 3 <= box["r_ref"] <= 40):
-            raise ValueError("Invalid IR ball parameters. Repeat learn.")
-    if len(appearance["boxes"]) != 2:
-        raise ValueError("Need separate left and right ball parameters")
 
 
 def check_view(cal):

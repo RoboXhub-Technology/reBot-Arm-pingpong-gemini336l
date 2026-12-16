@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing, nullcontext
 from pathlib import Path
+import shutil
 import sys
 import time
 
@@ -16,7 +17,7 @@ sys.path.insert(0, str(ROOT / "source"))
 sys.path.insert(0, str(ROOT / "real"))
 
 import gemini_calibration as gc
-from rebot_lab.perception.orbbec import Gemini, add_camera_args, check_profile, stereo
+from rebot_lab.perception.orbbec import Gemini, add_camera_args, camera_settings, stereo
 from two_camera_capture import GrayFinder
 
 
@@ -82,17 +83,27 @@ def record(cam, args):
     print(f"离线检查：python tools/ball_stream.py --camera gemini --replay {dest}")
 
 
-def learn(cam):
+def learn(cam, gray=None, save=True):
     dest = session_dir()
     images = []
-    for step, prompt in (("empty", "无球，手离开画面"), ("ball", "只放一颗静止球，保持背景不变，手离开画面")):
+    print("原图目录", dest)
+    for step, prompt in (("empty", "保留支撑物，移开球和手"), ("ball", "只放一颗静止球，保持背景不变，手离开画面")):
         input(prompt + "，回车采集 ")
-        pair = snapshot(cam)
-        cv2.imwrite(str(dest / (step + ".png")), np.hstack(pair))
+        frames = fresh(cam)
+        pair = np.median(frames, axis=0).astype(np.uint8)
+        if not cv2.imwrite(str(dest / (step + ".png")), np.hstack(pair)):
+            raise OSError(f"无法保存现场图像 {dest}")
         images.append(pair)
-    print(f"左右图保存在 {dest}")
-    result = gc.learn(cam.profile, *images)
-    gc.write(gc.DATA / "ball.json", result)
+    result = gc.learn(cam.profile, *images, gray=gray, pairs=frames)
+    if not save:
+        print("试采通过，未更新 ball.json。")
+        return
+    path = gc.DATA / "ball.json"
+    if path.exists():
+        backup = dest / "ball.previous.json"
+        shutil.copy2(path, backup)
+        print("旧认球参数备份至", backup)
+    gc.write(path, result)
     print("左右认球参数已保存。样本球心（左相机坐标，m）", np.round(result["sample_camera_m"], 4))
 
 
@@ -128,10 +139,11 @@ def sample(cam, camera, finders, text, reader, chain, session):
 
 def collect(cam, args):
     ball = gc.read(gc.DATA / "ball.json")
-    check_profile(ball["profile"], cam.profile)
+    gc.validate_appearance(ball, cam.profile)
     camera = stereo(cam.profile)
     finders = [GrayFinder(**box) for box in ball["boxes"]]
-    session = dict(profile=cam.profile, points=[])
+    session = dict(profile=cam.profile, boxes=ball["boxes"], points=[])
+    print("使用已保存的左右眼灰度和半径", ball["boxes"])
     reader_context, chain = nullcontext(), None
     prompt = "输入实测球心在机械臂底座系的 x y z（mm）"
     if args.read_joints:
@@ -187,34 +199,82 @@ def calibrate(session):
           f"已写入 {gc.DATA / 'calibration.json'}")
 
 
+def status():
+    """Check saved files only, without loading a camera or motor SDK."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    print("仅检查本地文件，不连接相机或 CAN，不验证实际安装位置。")
+    actuator = gc.spec.SDK_ROOT / "reBotArm_control_py" / "actuator" / "rebotarm.py"
+    print("只读关节采点 SDK", "已找到" if actuator.is_file() else "未找到", actuator)
+    for package in ("pyyaml", "motorbridge"):
+        try:
+            print(f"只读关节采点依赖 {package} {version(package)}")
+        except PackageNotFoundError:
+            print(f"当前环境未安装 {package}，不影响纯相机认球或手输坐标标定。")
+    if gc.LEVEL.is_file():
+        print("调平偏移（度）", gc.level_deg().tolist())
+    else:
+        print("未找到拍面调平结果。用关节角标定前请先调平并应用偏移。")
+    if not (gc.DATA / "ball.json").is_file():
+        print("未认球。请运行 python tools/gemini.py learn --laser on --gray 20 128")
+        return
+    ball = gc.read(gc.DATA / "ball.json")
+    profile = ball["profile"]
+    stereo(profile)
+    args = argparse.Namespace()
+    camera_settings(args, profile)
+    gc.validate_appearance(ball, profile)
+    print(f"认球 {args.width}×{args.height}@{args.fps}，曝光 {args.exposure}，增益 {args.gain}，激光 {args.laser}")
+    print("左右眼灰度和半径", ball["boxes"])
+    if not (gc.DATA / "calibration.json").is_file():
+        print("未找到外参。请按 docs/gemini_336l.md 选择实测坐标或只读关节角标定。")
+        return
+    cal = gc.read(gc.DATA / "calibration.json")
+    gc.validate(cal, ball, profile)
+    gc.check_view(cal)
+    if cal.get("reference") and not (gc.DATA / cal["reference"]).is_file():
+        raise ValueError("缺少相机位姿核验参考图，请检查标定目录。")
+    print(f"外参文件复算通过，共 {len(cal['points'])} 点。实机使用前请在已知点复核。")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="inspect saved ball, paddle level and extrinsics without opening any device")
     for name in ("check", "learn", "calibrate", "record"):
         p = sub.add_parser(name)
         add_camera_args(p)
         if name in ("check", "record"):
             p.add_argument("--seconds", type=float, default=5 if name == "check" else 3)
             p.add_argument("--show", action="store_true")
+        if name == "learn":
+            p.add_argument("--gray", type=int, nargs=2, metavar=("LO", "HI"),
+                           help="shared Y8 window, e.g. --gray 20 128 (default: tune each eye automatically)")
+            p.add_argument("--dry-run", action="store_true", help="test and save images without replacing ball.json")
         if name == "calibrate":
             mode = p.add_mutually_exclusive_group()
             mode.add_argument("--from-saved", type=Path, help="solve saved points.json without hardware")
             mode.add_argument("--read-joints", action="store_true", help="read-only six-axis CAN, manually supported poses")
             p.add_argument("--face-layer-mm", type=float, default=0., help="extra layer on the printed paddle (FK only)")
     a = parser.parse_args()
+    if a.command == "status":
+        status()
+        return
     if hasattr(a, "seconds") and not 0 < a.seconds < float("inf"):
         parser.error("invalid --seconds")
     if a.command == "calibrate" and a.from_saved:
         calibrate(gc.read(a.from_saved))
         return
-    if a.command in ("calibrate", "record") and a.gain is None:
-        a.gain = gc.read(gc.DATA / "ball.json")["profile"]["gain"]
+    if a.command == "learn" and a.gray is not None and not 0 <= a.gray[0] < a.gray[1] <= 255:
+        parser.error("灰度范围应满足 0 <= LO < HI <= 255")
+    if a.command in ("calibrate", "record"):
+        camera_settings(a, gc.read(gc.DATA / "ball.json")["profile"])
     with closing(Gemini(a)) as cam:
         if a.command == "check":
             print("K =", cam.matrix)
             check(cam, a.seconds, a.show)
         elif a.command == "learn":
-            learn(cam)
+            learn(cam, a.gray, save=not a.dry_run)
         elif a.command == "calibrate":
             calibrate(collect(cam, a))
         else:

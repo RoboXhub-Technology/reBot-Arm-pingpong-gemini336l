@@ -46,6 +46,88 @@ def image(centers=(240,)):
 
 
 class TestCalibration(unittest.TestCase):
+    def test_gray_window_and_ambiguity(self):
+        # A static distractor in one eye can outrank the ball without a stereo match.
+        empty = np.full_like(EMPTY, 5)
+        cv2.circle(empty[1], (120, 350), 10, 60, -1)
+        ball = empty.copy()
+        for im, u in zip(ball, (320, 270)):
+            cv2.circle(im, (u, 240), 10, 35, -1)
+        result = gc.learn(PROFILE, empty, ball, gray=(20, 128), pairs=[ball]*11)
+        self.assertEqual([(b["g_lo"], b["g_hi"]) for b in result["boxes"]], [(20,128)]*2)
+        np.testing.assert_allclose(result["sample_camera_m"], [0,0,.76], atol=1e-6)
+        for limits in ((-1, 90), (50, 50), (0, 256), (40, 128)):
+            with self.assertRaises(ValueError):
+                gc.learn(PROFILE, empty, ball, gray=limits)
+        with self.assertRaisesRegex(ValueError, "Unique ball"):
+            gc.learn(PROFILE, empty, ball, gray=(20,128), pairs=[ball]*8 + [empty]*3)
+        # An actual second stereo ball invalidates both calibration and learning.
+        for pair in (empty, ball):
+            cv2.circle(pair[0], (170,350), 10, 60, -1)
+        with self.assertRaisesRegex(ValueError, "双目"):
+            gc.learn(PROFILE, empty, ball, gray=(20, 128))
+
+    def test_cli_learn_backup_dry_run_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch("builtins.input", return_value=""), patch.object(gemini, "Gemini") as camera:
+            camera.return_value.profile = dict(PROFILE, laser=True, gain=64)
+            target = gc.DATA / "ball.json"
+            gc.write(target, {"previous": True})
+            for mode in ("trial", "failed", "save"):
+                args = ["gemini.py", "learn", "--gray", "90", "220", "--laser", "on"]
+                if mode == "trial":
+                    args.append("--dry-run")
+                frames = [image()] * 11 if mode != "failed" else [image()] * 8 + [EMPTY] * 3
+                with patch.object(sys, "argv", args), patch.object(gemini.time, "strftime", return_value=mode), \
+                        patch.object(gemini, "fresh", side_effect=[[EMPTY]*11, frames]):
+                    if mode == "failed":
+                        with self.assertRaisesRegex(ValueError, "Unique ball"):
+                            gemini.main()
+                    else:
+                        gemini.main()
+                if mode != "save":
+                    self.assertEqual(gc.read(target), {"previous": True})
+            self.assertEqual(gc.read(gc.DATA / "save" / "ball.previous.json"), {"previous": True})
+            self.assertIs(gc.read(target)["profile"]["laser"], True)
+            self.assertEqual(gc.read(target)["boxes"][0]["g_lo"], 90)
+            self.assertEqual(camera.return_value.close.call_count, 3)
+
+    def test_camera_commands_reuse_learned_settings(self):
+        profile = dict(PROFILE, laser=True, exposure=850, gain=42)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch.object(gemini, "Gemini") as open_camera, patch.object(gemini, "collect"), \
+                patch.object(gemini, "calibrate"), patch.object(gemini, "record"):
+            gc.write(gc.DATA / "ball.json", {"profile": profile})
+            for mode in ("record", "calibrate"):
+                with patch.object(sys, "argv", ["gemini.py", mode]):
+                    gemini.main()
+                    args = open_camera.call_args.args[0]
+                    self.assertEqual((args.laser, args.exposure, args.gain), ("on",850,42))
+            with patch.object(sys, "argv", ["gemini.py", "calibrate", "--laser", "off"]), \
+                    self.assertRaisesRegex(ValueError, "conflicts"):
+                gemini.main()
+            self.assertEqual(open_camera.call_count, 2)
+
+    def test_status_and_stale_calibration(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch.object(gc, "LEVEL", Path(tmp)/"level.json"), patch.object(sys, "argv", ["gemini.py", "status"]), \
+                patch.object(gemini, "Gemini", side_effect=AssertionError), \
+                patch.object(read_joints, "joint_reader", side_effect=AssertionError):
+            gemini.main()
+            ball = gc.learn(PROFILE, EMPTY, image())
+            gc.write(gc.DATA / "ball.json", ball)
+            gc.write(gc.LEVEL, {"level_offset_deg": [0.]*6})
+            cal = gc.solve(dict(samples(), boxes=ball["boxes"], level_deg=[0.]*6))
+            gc.write(gc.DATA / "calibration.json", cal)
+            gemini.main()
+            gc.write(gc.LEVEL, {"level_offset_deg": [1.]*6})
+            with self.assertRaisesRegex(ValueError, "leveling"):
+                gemini.main()
+            ball["boxes"][0]["g_lo"] += 1
+            gc.write(gc.DATA / "ball.json", ball)
+            with self.assertRaisesRegex(ValueError, "Ball parameters"):
+                gemini.main()
+
     def test_fit_and_guard(self):
         cal = gc.solve(samples())
         self.assertLess(max(cal["loo_mm"]), 1e-8)
@@ -233,6 +315,7 @@ class TestStereo(unittest.TestCase):
                 udp = sock.return_value.__enter__.return_value
                 udp.recvfrom.side_effect = BlockingIOError()
                 bs.live(a, self.cal, self.appearance)
+                self.assertEqual((a.laser, a.exposure, a.gain), ("off", 1000, 20))
                 if dry:
                     sock.assert_not_called()
                 else:
