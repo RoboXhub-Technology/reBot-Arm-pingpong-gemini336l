@@ -17,6 +17,7 @@ import ball_stream as bs
 import cam_motion
 import gemini
 import gemini_calibration as gc
+import gemini_drop_guide as gd
 import read_joints
 from rebot_lab.perception.orbbec import Gemini, stereo, stereo_geometry
 
@@ -345,6 +346,96 @@ class TestGeminiDemo(unittest.TestCase):
         check.assert_called_once()
         udp.sendto.assert_called_once()
         self.assertEqual(udp.sendto.call_args.args[1], ("127.0.0.1", 9874))
+
+    def test_drop_guide_requires_live_demo_without_udp(self):
+        for args in (["--camera", "gemini", "--demo"], ["--camera", "gemini", "--no-udp"],
+                     ["--demo", "--no-udp"], ["--camera", "gemini", "--demo", "--no-udp", "--replay", "test"]):
+            with self.subTest(args=args), patch.object(sys, "argv", ["ball_stream.py", "--drop-guide", *args]), \
+                    patch.object(bs, "live", side_effect=AssertionError), \
+                    patch.object(bs, "replay_gemini", side_effect=AssertionError), self.assertRaises(SystemExit):
+                bs.main()
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        a = NS(camera="gemini", drop_guide=True, no_udp=True)
+        with self.assertRaisesRegex(ValueError, "without UDP"):
+            bs.run_stream(a, Mock(), loc, None, self.cal, Mock(), Mock())
+
+    def test_drop_guide_stops_before_preview_on_failed_pose_check(self):
+        cam = Mock(profile=PROFILE, B=.095, matrix=np.asarray(PROFILE["K"]))
+        cam.grab.side_effect = [(0., 0, *EMPTY)]
+        a = NS(camera="gemini", demo=True, drop_guide=True, no_udp=True)
+        with patch.object(bs, "Gemini", return_value=cam), patch.object(cv2, "imread", return_value=EMPTY[0]), \
+                patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1., 4.]))), \
+                patch.object(bs, "check_demo_pose", side_effect=RuntimeError("pose failed")), \
+                patch.object(cv2, "imshow") as show, self.assertRaisesRegex(RuntimeError, "pose failed"):
+            bs.live(a, self.cal, self.ball)
+        show.assert_not_called()
+        cam.close.assert_called_once()
+
+    def test_drop_guide_live_processes_a_drop_between_preview_frames(self):
+        gc.write(gc.calibration_path(True), self.cal)
+        argv = ["ball_stream.py", "--camera", "gemini", "--demo", "--no-udp", "--drop-guide"]
+        cam = Mock(profile=PROFILE, B=.095, matrix=np.asarray(PROFILE["K"]))
+        falling = [(4. + i/90., i, *image((260 + 5*i,))) for i in range(8)]
+        cam.grab.side_effect = [(0., 0, *EMPTY), *falling, (4. + 8/90., 8, *EMPTY)]
+        clock = NS(time=Mock(side_effect=[0., 1.] + [4.1] * 50), perf_counter=lambda: 0.)
+        with patch.object(sys, "argv", argv), patch.object(bs, "Gemini", return_value=cam), \
+                patch.object(bs.socket, "socket") as sock, patch.object(bs.threading, "Thread"), \
+                patch.object(bs, "time", clock), patch.object(cv2, "imread", return_value=EMPTY[0]), \
+                patch.object(bs, "check_demo_pose") as check, patch.object(cv2, "imshow") as show, \
+                patch.object(cv2, "waitKey", return_value=ord("q")), patch("builtins.print") as output:
+            bs.main()
+        check.assert_called_once()
+        sock.assert_not_called()
+        show.assert_called_once()
+        self.assertEqual(show.call_args.args[0], gd.WINDOW)
+        preview = show.call_args.args[1]
+        self.assertTrue(np.all(preview == gd.AMBER, axis=2).any())
+        self.assertEqual(sum("上次下落（8 帧）" in str(c) for c in output.call_args_list), 1)
+        cam.close.assert_called_once()
+
+    def test_drop_guide_projects_one_target_and_preserves_input(self):
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        guide = gd.DropGuide(loc)
+        uv, radius = guide.project(guide.target)
+        np.testing.assert_allclose(guide.target, [.44, 0., .60], atol=.0001)
+        np.testing.assert_allclose(uv, [[320, 240], [270, 240]], atol=.1)
+        self.assertAlmostEqual(radius, 400 * .02 / .76, places=2)
+        frames = image()
+        frames.flags.writeable = False
+        canvas = guide.render(*frames)
+        np.testing.assert_array_equal(frames, image())
+        for view in (canvas[:, :gd.WIDTH], canvas[:, -gd.WIDTH:]):
+            self.assertTrue(np.all(view[48:48+gd.HEIGHT] == gd.CYAN, axis=2).any())
+
+    def test_drop_guide_reports_median_once_then_expires(self):
+        guide = gd.DropGuide(bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True))
+        for i in range(8):
+            # One lateral outlier should not change the suggested release.
+            point = guide.target + [-.056 if i != 2 else .08, -.021, -.01*i]
+            self.assertIsNone(guide.update(i/90., i, [(point,)]))
+        msg = guide.update(8/90., 8, [])
+        self.assertIn("远离底座 5.6 cm", msg)
+        self.assertIn("向左 2.1 cm", msg)
+        self.assertIsNone(guide.update(4., 360, []))
+        np.testing.assert_allclose(guide.last.shift_cm, [5.6, 2.1])
+        self.assertIsNone(guide.update(5.1, 459, []))
+        self.assertIsNone(guide.last)
+        self.assertEqual(gd.directions([-1., -2.], chinese=True), ["靠近底座 1.0 cm", "向右 2.0 cm"])
+        self.assertEqual(gd.directions([.1, -.1]), ["< 0.5 cm", "< 0.5 cm"])
+
+    def test_drop_guide_rejects_broken_stationary_and_rising_tracks(self):
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        for case in ("blank", "ambiguous", "skipped", "delay", "stationary", "rising"):
+            guide = gd.DropGuide(loc)
+            for i in range(6):
+                dz = {"stationary": 0., "rising": .01}.get(case, -.01)
+                pts = [(guide.target + [0., 0., dz*i],)]
+                if i == 3 and case in ("blank", "ambiguous"):
+                    pts = [] if case == "blank" else pts * 2
+                n = i + int(i >= 3 and case == "skipped")
+                t = i/90. + (.05 if i >= 3 and case == "delay" else 0.)
+                self.assertIsNone(guide.update(t, n, pts), case)
+                self.assertIsNone(guide.last, case)
 
     def test_reference_set_uses_original_numbers(self):
         cal = gc.solve(gc.demo_samples(self.session, [2, 6]))

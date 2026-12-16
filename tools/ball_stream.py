@@ -5,6 +5,7 @@
     python tools/ball_stream.py            # live, sends to 127.0.0.1:9870
     python tools/ball_stream.py --show     # + a window (left infrared, candidates)
     python tools/ball_stream.py --camera gemini --no-udp --show  # Gemini setup: docs/gemini_336l.md
+    python tools/ball_stream.py --camera gemini --demo --no-udp --drop-guide  # unpowered practice drops
     python tools/ball_stream.py --replay logs/camera/two_cam/20261206_213724
                                                                           # offline check on a recording
 
@@ -377,6 +378,13 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
 
     gemini = a.camera == "gemini"
     demo = loc.volume == "demo"
+    guide = None
+    if getattr(a, "drop_guide", False):
+        if not (gemini and demo and a.no_udp and out is None):
+            raise ValueError("--drop-guide requires Gemini demo diagnostics without UDP")
+        import gemini_drop_guide
+
+        guide = gemini_drop_guide.DropGuide(loc)
     ref_ir = None
     if gemini and cal.get("reference"):
         path = gc.DATA / cal["reference"]
@@ -494,8 +502,12 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
     deploy = (DEPLOY[0], bounce_demo.PORT) if demo else DEPLOY
     max_age = bounce_demo.MAX_AGE if demo else 0.15
     half, heights = (bounce_demo.HALF, bounce_demo.Z) if demo else (COLUMN_HALF, COLUMN_Z)
-    if demo:
+    if demo and not guide:
         print("Gemini 展示模式，仅配合 deploy_bounce.py --demo 使用。")
+    if guide:
+        print("放球辅助：保持机械臂折叠失能，不要启动控制端。站在底座后面朝向拍心，左右以此方向为准。")
+        print(f"在左右图中将白球对准青色圆环，练习目标为底座坐标 {np.round(100 * guide.target, 1)} cm。"
+              "橙圈是当前球心，橙点是最近的下落轨迹。按 q 或 Esc 退出。", flush=True)
     print(f"无球画面已拍。左红外亮度 {loc.fin.g_lo}–{loc.fin.g_hi}、球半径约 {loc.fin.r_ref or 0:.1f} px（来自 {a.box_src}）；"
           + (f"工作空间（回球）：x {RETURN_BOX[0]}、y {RETURN_BOX[1]}、z {RETURN_BOX[2]} m（从人到拍子的通道）"
              if a.volume == "return" else
@@ -535,7 +547,15 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
                 lat.append(1000 * (time.time() - t))
             elif pts:
                 namb += 1
-            if a.show and n % show_every == 0:
+            if guide:
+                summary = guide.update(t, fn, pts)
+                if summary:
+                    print(f"\n{summary}", flush=True)
+                if n % show_every == 0:
+                    cv2.imshow(gemini_drop_guide.WINDOW, guide.render(L, R))
+                    if cv2.waitKey(1) & 255 in (ord("q"), 27):
+                        break
+            elif a.show and n % show_every == 0:
                 img = cv2.cvtColor(L, cv2.COLOR_GRAY2BGR)
                 x0, y0, x1, y1 = loc.pose[3]
                 cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (80, 80, 80), 1)
@@ -569,6 +589,8 @@ def main() -> None:
     ap.add_argument("--camera", choices=["d435", "gemini"], default="d435")
     ap.add_argument("--demo", action="store_true", help="Gemini only: restricted 50 cm view, UDP 9874")
     ap.add_argument("--save-pose", action="store_true", help="save startup empty.png and pose.json (--demo --no-udp)")
+    ap.add_argument("--drop-guide", action="store_true",
+                    help="live stereo drop targets and horizontal correction (--camera gemini --demo --no-udp)")
     ap.add_argument("--no-udp", action="store_true", help="diagnostics only, no sockets")
     ap.add_argument("--show", action="store_true", help="window: left infrared image with the candidates (10 Hz)")
     ap.add_argument("--box", type=Path, default=None,
@@ -580,6 +602,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.save_pose and not (a.camera == "gemini" and a.demo and a.no_udp and not a.replay):
         ap.error("--save-pose requires a live --camera gemini --demo --no-udp check")
+    if a.drop_guide and not (a.camera == "gemini" and a.demo and a.no_udp and not a.replay):
+        ap.error("--drop-guide requires a live --camera gemini --demo --no-udp check")
     if a.camera == "gemini":
         if a.volume != "bounce" or a.box:
             ap.error("Gemini supports bounce only. Use tools/gemini.py learn instead of --box.")
