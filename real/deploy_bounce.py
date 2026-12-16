@@ -45,6 +45,7 @@ import balance_ball as bb  # noqa: E402
 
 from rebot_lab import spec  # noqa: E402
 from rebot_lab.carry import PaddleIK, frame_from_normal  # noqa: E402
+from rebot_lab.perception import bounce_demo  # noqa: E402
 from rebot_lab.perception.ekf import BallEKF, Paddle  # noqa: E402
 from rebot_lab.policy_io import EmaJointTargets, NumpyMLPPolicy  # noqa: E402
 from rebot_lab.urdf_fk import UrdfChain  # noqa: E402
@@ -170,6 +171,7 @@ def load_cal(cal):
 class Bouncer:
     def __init__(self, arm, src, now_fn, policy, model: Model, cal, a, log=None):
         self.arm, self.src, self.now, self.policy, self.model, self.a, self.log = arm, src, now_fn, policy, model, a, log
+        self.demo_home = model.paddle(HOME)[0] if getattr(a, "demo", False) else None
         self.Rcb, self.tcb, self.d = load_cal(cal)
         self.ema = EmaJointTargets(spec.BOUNCE.JOINT_LIMITS, spec.BOUNCE.EMA_ALPHA)
         self.ekf = BallEKF(ball_radius=spec.BOUNCE.BALL_RADIUS, restitution=a.ekf_restitution, gravity=a.ekf_gravity)
@@ -381,6 +383,11 @@ class Bouncer:
         for m in self.src.messages(now):
             if "ball" not in m and "ball_base" not in m:
                 continue
+            if self.demo_home is not None:
+                # Apply the same volume and latency gate to simulated and live measurements.
+                if (not bounce_demo.inside(m.get("ball_base"), self.demo_home)
+                        or not 0 <= now - float(m["t"]) < bounce_demo.MAX_AGE):
+                    continue
             if now - float(m["t"]) > 0.15:  # stale (the loop was busy): useless for a bouncing ball
                 if self.raw_log is not None:
                     self.raw_log.writerow([f"{m['t']:.4f}", f"{now:.4f}", self.phase, "", "", "", "stale"])
@@ -448,6 +455,9 @@ class Bouncer:
         self.flush()
         self.n_meas = 0
         self.phase = "wait"
+        if self.demo_home is not None:
+            self.recent.clear()
+            self.last_meas = -1e9
         self.ekf = BallEKF(ball_radius=spec.BOUNCE.BALL_RADIUS, restitution=self.a.ekf_restitution, gravity=self.a.ekf_gravity)
         # ---- wait: hold home until the ball is seen in play: over the face (not beside it), tracked steadily
         t_low = None
@@ -471,7 +481,11 @@ class Bouncer:
                 falling = over and 0.02 < rel[2] < 0.6 and v[2] < -0.4
                 low = over and -0.005 < rel[2] < 0.05 and float(np.linalg.norm(v - pad.velocity)) < 0.3
                 t_low = (t_low or now()) if low else None
-                if falling or (t_low is not None and now() - t_low > 0.25):
+                if self.demo_home is not None:
+                    # Hand drop only. Never start the demo from a ball held on the face.
+                    if falling and bounce_demo.inside(p, self.demo_home):
+                        break
+                elif falling or (t_low is not None and now() - t_low > 0.25):
                     break
         self.phase = "run"
         # ---- run
@@ -484,10 +498,14 @@ class Bouncer:
             qv, dq = self.state_q()
             pad = self.paddle_now(qv, now())
             est = self.sense(now(), pad, qv)
-            if est is None or now() - self.last_meas > 0.3:
+            lost_s = bounce_demo.MAX_AGE if self.demo_home is not None else 0.3
+            if est is None or now() - self.last_meas > lost_s:
                 reason = "ball lost (camera)"
                 break
             p, v = est
+            if self.demo_home is not None and not bounce_demo.inside(p, self.demo_home):
+                reason = "ball outside demo volume"
+                break
             if sim is not None and self.log_err is not None:  # debug: estimate vs truth (and optionally use the truth)
                 p_true, v_true = sim.d.qpos[sim.bq:sim.bq + 3].copy(), sim.d.qvel[sim.bv:sim.bv + 3].copy()
                 h_true = float((p_true - pad.center) @ pad.normal) - spec.BOUNCE.BALL_RADIUS
@@ -718,19 +736,33 @@ def run_relay(bouncer: Bouncer, a, sim, shadow: bool) -> dict:
     return total
 
 
-def main() -> None:
+def load_demo():
+    """Verify the same calibration as ball_stream before starting any driver."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gemini_calibration as gc
+
+    cal = gc.read(gc.calibration_path(True))
+    gc.validate(cal, gc.read(gc.DATA / "ball.json"), cal["profile"])
+    gc.check_view(cal, demo=True)
+    if cal["profile"]["fps"] != 90:
+        raise ValueError("Gemini demo requires a 90 fps calibration")
+    return cal
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["mujoco", "real"], default="mujoco")
     ap.add_argument("--policy", type=Path, required=True, help=".npz (tools/onnx_to_npz.py) or .onnx with a .npz next to it")
-    ap.add_argument("--mode", choices=["run", "shadow", "relay", "relay-shadow"], default="run",
+    ap.add_argument("--demo", action="store_true", help="Gemini restricted view, drops only, no wrist; real defaults to shadow")
+    ap.add_argument("--mode", choices=["run", "shadow", "relay", "relay-shadow"],
                     help="shadow: the policy runs on the real ball but the arm holds home (check the actions first); "
                          "relay: wrist-camera balance catches and centers the ball, then the policy bounces it, and "
                          "balance takes over again when it comes back to rest (relay-shadow: policy computes only)")
     ap.add_argument("--relay-s", type=float, default=120.0, help="relay: how long to run")
     ap.add_argument("--wrist-udp-port", type=int, default=9873)
     ap.add_argument("--no-wrist", action="store_true", help="do not use the wrist camera")
-    ap.add_argument("--episodes", type=int, default=5, help="balls (mujoco: drops; real: one per ball you put in)")
-    ap.add_argument("--max-s", type=float, default=30.0, help="max seconds per ball")
+    ap.add_argument("--episodes", type=int, help="balls (default 5, --demo 1)")
+    ap.add_argument("--max-s", type=float, help="max seconds per ball (default 30, --demo 5)")
     ap.add_argument("--wait-s", type=float, default=60.0, help="real: how long to wait for a ball")
     ap.add_argument("--max-joint-speed", type=float, default=V.MAX_TARGET_RATE, help="target rate cap (= training)")
     ap.add_argument("--friction-ff", type=float, default=0.7)
@@ -789,7 +821,32 @@ def main() -> None:
     g.add_argument("--sim-cam-pos", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
                    help="simulated D435i position in the base frame (default 0.2 -0.6 0.9 = the old layout, looking "
                         "down; the 2026-12-06 layout: 0.466 -0.565 0.488, level, from the side)")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    a.mode = a.mode or ("shadow" if a.demo and a.backend == "real" else "run")
+    if a.episodes is None:
+        a.episodes = 1 if a.demo else 5
+    if a.max_s is None:
+        a.max_s = 5.0 if a.demo else 30.0
+    if a.demo:
+        if a.cams != "calib" or a.mode.startswith("relay") or a.learn_scale or a.recalibrate:
+            ap.error("--demo uses the saved Gemini calibration, no relay or tracker calibration")
+        if (not 0 < a.max_joint_speed <= V.MAX_TARGET_RATE or not 0 < a.zero_tol <= 0.15
+                or a.no_blacklist or a.sim_truth_ball):
+            ap.error("--demo requires the normal speed, zero-pose and measurement guards")
+        if a.backend == "real" and (a.yes or a.episodes != 1 or not 0 < a.max_s <= 5):
+            ap.error("Real --demo is a single drop, max 5 s, with manual confirmation")
+        a.no_wrist, a.udp_port, a.start = True, bounce_demo.PORT, "drop"
+    return a
+
+
+def main() -> None:
+    a = parse_args()
+    if a.demo:
+        try:
+            demo_cal = load_demo()
+        except (ValueError, KeyError, OSError) as exc:
+            raise SystemExit(f"Gemini demo: {exc}") from exc
+        print(f"Gemini demo: {a.mode}, UDP {a.udp_port}, ±12 cm, -5 to +50 cm, drop only.")
     if a.ekf_gravity is None:
         a.ekf_gravity = 9.59 if a.backend == "real" else a.sim_ball_geff
 
@@ -808,7 +865,6 @@ def main() -> None:
 
     sim = None
     if a.backend == "mujoco":
-        a.max_joint_speed = a.max_joint_speed
         a.sim_phantom, a.sim_wrist_latency_ms, a.sim_wrist_flip_x = False, 60.0, False
         sim = bb.SimRig(a)
         sim.ball_view = 0.6
@@ -817,6 +873,13 @@ def main() -> None:
         sim.stereo_scale, sim.ray_noise = a.sim_stereo_scale, a.sim_ray_noise_mm / 1000.0
         if a.sim_cam_pos is not None:
             sim.cam_pos = np.array(a.sim_cam_pos, float)
+        if a.demo:
+            profile = demo_cal["profile"]
+            K = np.asarray(profile["K"])
+            R, t = np.asarray(demo_cal["R_cam_from_base"]), np.asarray(demo_cal["t_cam_from_base"])
+            sim.cam_pos = -R.T @ t
+            sim.view = dict(R=R, t=t, fx=K[0, 0], fy=K[1, 1], cx=K[0, 2], cy=K[1, 2],
+                            B=profile["baseline_m"], W=profile["width"], H=profile["height"], margin=0)
         sim.base_frame_msgs = a.cams == "calib"  # like tools/ball_stream.py: the ball in the base frame, no paddle
         tx, ty = np.radians(a.sim_gravity_tilt_deg)
         gdir = np.array([np.tan(tx), np.tan(ty), -1.0])
@@ -963,6 +1026,8 @@ def main() -> None:
                 sim.d.qpos[sim.bq:sim.bq + 7] = [*p, 1, 0, 0, 0]
                 sim.d.qvel[sim.bv:sim.bv + 6] = 0.0
                 print(f"\nball {ep + 1}: {'put on the paddle' if launch else f'dropped from {100 * h:.0f} cm'}", flush=True)
+            elif a.demo:
+                print(f"\nball {ep + 1}: release from 15-20 cm above the centre. Keep clear of the arm.", flush=True)
             else:
                 print(f"\nball {ep + 1}: hold the ball 15-30 cm above the paddle center and let it go"
                       " (or put it on the paddle)", flush=True)

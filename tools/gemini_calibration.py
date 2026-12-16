@@ -8,6 +8,7 @@ import numpy as np
 
 from drop_analysis import COLUMN_Z
 from rebot_lab import spec
+from rebot_lab.perception import bounce_demo
 from rebot_lab.perception.orbbec import check_profile, match, stereo
 from rebot_lab.urdf_fk import UrdfChain
 from two_camera_capture import IR_DIFF_THRESHOLD, GrayFinder, changed, locate_ball, reference
@@ -16,6 +17,25 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "logs" / "gemini"
 LEVEL = ROOT / "logs" / "bounce" / "camera_to_base.json"
 MIN_POINTS = 12
+
+
+def calibration_path(demo=False):
+    return DATA / ("calibration_demo.json" if demo else "calibration.json")
+
+
+def demo_samples(samples, exclude):
+    """Keep the original file and its one-based row numbers for audit. No automatic pruning."""
+    if "passed" in samples or "demo" in samples:
+        raise ValueError("展示模式需使用原始 points.json，不要对筛选结果重复编号。")
+    rows = samples["points"]
+    if (len(set(exclude)) != len(exclude)
+            or any(type(i) is not int or not 1 <= i <= len(rows) for i in exclude)):
+        raise ValueError("--exclude 必须为不重复的原图编号，从 1 开始。")
+    if not samples.get("reference") or "boxes" not in samples:
+        raise ValueError("缺少原始采点参考图或认球参数。")
+    keep = [i for i in range(1, len(rows) + 1) if i not in exclude]
+    return dict(samples, demo=True, excluded=sorted(exclude), point_ids=keep,
+                points=[rows[i-1] for i in keep])
 
 
 def read(path):
@@ -197,6 +217,13 @@ def validate_appearance(appearance, profile):
 def validate(cal, appearance, profile, live=True):
     if cal.get("passed") is not True:
         raise ValueError("Missing accepted Gemini calibration")
+    if cal.get("demo"):
+        if "boxes" not in cal or not cal.get("reference"):
+            raise ValueError("展示标定缺少认球参数或参考图。")
+        if live and not (DATA / cal["reference"]).is_file():
+            raise ValueError("展示标定缺少原始采点参考图，请保留采点目录。")
+        if any("joints_rad" in row for row in cal["points"]) and "level_deg" not in cal:
+            raise ValueError("展示标定缺少调平记录。")
     check_profile(cal["profile"], profile)
     validate_appearance(appearance, profile)
     if "boxes" in cal and cal["boxes"] != appearance["boxes"]:
@@ -211,10 +238,23 @@ def validate(cal, appearance, profile, live=True):
             raise ValueError(f"Gemini calibration mismatch: {field}")
 
 
-def check_view(cal):
-    """The vertical centre line (with a ball radius on each side) must fit both images."""
+def check_view(cal, *, demo=False):
+    """Full mode checks the centre line. Demo requires the entire smaller volume in both eyes."""
+    if cal.get("demo", False) is not demo:
+        raise ValueError("标定模式不符，请检查 --demo 和外参文件。")
     camera = stereo(cal["profile"])
     R, t = np.array(cal["R_cam_from_base"]), np.array(cal["t_cam_from_base"])
+    if demo:
+        # A convex frustum containing all eight corners also contains the whole box.
+        # Expand in all three axes for the ball radius and the 10 mm LOO limit.
+        for corner in bounce_demo.corners(cal["home_m"], spec.BOUNCE.BALL_RADIUS + 0.010):
+            pc = R @ corner + t
+            if pc[2] <= 0:
+                raise ValueError("展示区域位于相机后方。")
+            u, v, ur, _ = camera.project(pc)
+            if not (0 <= ur <= u < camera.width and 0 <= v < camera.height):
+                raise ValueError("展示区域越界，双目必须覆盖拍心前后左右各 12 cm、高度 -5 到 +50 cm 和球体余量。")
+        return
     for z in COLUMN_Z:
         pc = R @ (np.array(cal["home_m"]) + [0, 0, z]) + t
         if pc[2] <= 0:

@@ -45,6 +45,7 @@ from drop_analysis import COLUMN_HALF, COLUMN_Z, column, in_column  # noqa: E402
 # lob rally (real/deploy_return.py): the corridor from the player to the paddle, robot base frame (m)
 RETURN_BOX = ((0.25, 1.15), (-0.45, 0.65), (0.05, 1.30))  # player at 1.0-1.4 m: their hand / racket stays out
 from two_camera_capture import GrayFinder, changed  # noqa: E402  (same ball rule)
+from rebot_lab.perception import bounce_demo  # noqa: E402
 from rebot_lab.perception.orbbec import Gemini, add_camera_args, camera_settings, match, stereo  # noqa: E402
 import gemini_calibration as gc  # noqa: E402
 
@@ -89,11 +90,15 @@ class IrBallLocator:
         self.set_pose(self.R_cal, self.t_cal)
 
     def inside(self, p) -> bool:
+        if self.volume == "demo":
+            return bounce_demo.inside(p, self.c0)
         if self.volume == "return":
             return all(lo < x < hi for x, (lo, hi) in zip(p, RETURN_BOX))
         return in_column(p, self.c0)
 
     def _corners(self):
+        if self.volume == "demo":
+            return list(bounce_demo.corners(self.c0))
         if self.volume == "return":
             return [np.array([x, y, z]) for x in RETURN_BOX[0] for y in RETURN_BOX[1] for z in RETURN_BOX[2]]
         return [self.c0 + np.array([sx * COLUMN_HALF, sy * COLUMN_HALF, z])
@@ -171,18 +176,18 @@ class IrBallLocator:
                 "ray": [round(float(x), 4) for x in ray / np.linalg.norm(ray)], "n": int(n)}
 
 
-def gemini_locator(cal, appearance, profile, live=True):
+def gemini_locator(cal, appearance, profile, live=True, *, demo=False):
     gc.validate(cal, appearance, profile, live)
-    gc.check_view(cal)
+    gc.check_view(cal, demo=demo)
     k = stereo(profile)
     left, right = appearance["boxes"]
     return IrBallLocator(cal, left, k.fx, k.fy, k.cx, k.cy, k.baseline, (k.height, k.width),
-                         right_box=right, camera=k)
+                         volume="demo" if demo else "bounce", right_box=right, camera=k)
 
 
-def replay_gemini(d):
+def replay_gemini(d, *, demo=False):
     data = gc.read(d / "record.json")
-    loc = gemini_locator(data["calibration"], data["appearance"], data["profile"], live=False)
+    loc = gemini_locator(data["calibration"], data["appearance"], data["profile"], live=False, demo=demo)
     empty = np.load(d / "empty.npy", allow_pickle=False)
     if empty.shape != (2, *loc.shape) or empty.dtype != np.uint8:
         raise ValueError("Invalid empty frames")
@@ -292,7 +297,7 @@ def live(a, cal: dict, box: dict) -> None:
             if a.fps != 90 and not a.no_udp:
                 raise ValueError("Gemini bounce requires 90 fps. Use --no-udp for other profiles.")
             cam = stack.enter_context(closing(Gemini(a)))
-            loc = gemini_locator(cal, box, cam.profile)
+            loc = gemini_locator(cal, box, cam.profile, demo=getattr(a, "demo", False))
             Kir = cam.matrix
         else:
             cam = stack.enter_context(closing(IrPair(1000 if a.exposure is None else a.exposure,
@@ -424,12 +429,18 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
                 watch["pending"] = pose
 
     threading.Thread(target=watcher, daemon=True).start()
+    demo = loc.volume == "demo"
+    deploy = (DEPLOY[0], bounce_demo.PORT) if demo else DEPLOY
+    max_age = bounce_demo.MAX_AGE if demo else 0.15
+    half, heights = (bounce_demo.HALF, bounce_demo.Z) if demo else (COLUMN_HALF, COLUMN_Z)
+    if demo:
+        print("Gemini 展示模式，仅配合 deploy_bounce.py --demo 使用。")
     print(f"无球画面已拍。左红外亮度 {loc.fin.g_lo}–{loc.fin.g_hi}、球半径约 {loc.fin.r_ref or 0:.1f} px（来自 {a.box_src}）；"
           + (f"工作空间（回球）：x {RETURN_BOX[0]}、y {RETURN_BOX[1]}、z {RETURN_BOX[2]} m（从人到拍子的通道）"
              if a.volume == "return" else
-             f"工作空间：拍子中心 {np.round(loc.c0, 3)} 周围 ±{100 * COLUMN_HALF:.0f} cm、拍面上方 "
-             f"{100 * COLUMN_Z[0]:.0f}…{100 * COLUMN_Z[1]:.0f} cm")
-          + (f"\n发送到 {DEPLOY[0]}:{DEPLOY[1]}。" if out else "\n仅诊断，未开启 UDP。") + "Ctrl+C 结束。", flush=True)
+             f"工作空间：拍子中心 {np.round(loc.c0, 3)} 周围 ±{100 * half:.0f} cm、拍面上方 "
+             f"{100 * heights[0]:.0f}…{100 * heights[1]:.0f} cm")
+          + (f"\n发送到 {deploy[0]}:{deploy[1]}。" if out else "\n仅诊断，未开启 UDP。") + "Ctrl+C 结束。", flush=True)
 
     if not gemini and "global" not in getattr(cam, "domain", "global").lower():
         print(f"！D435i 时间戳不是主机时钟（{cam.domain}）：部署程序会把所有测量当成过期的")
@@ -458,8 +469,8 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
             n += 1
             if len(pts) == 1:
                 n1 += 1
-                if out is not None and (not gemini or 0 <= time.time() - t < 0.15):
-                    out.sendto(json.dumps(loc.message(t, pts[0][0], fn)).encode(), DEPLOY)
+                if out is not None and (not gemini or 0 <= time.time() - t < max_age):
+                    out.sendto(json.dumps(loc.message(t, pts[0][0], fn)).encode(), deploy)
                 lat.append(1000 * (time.time() - t))
             elif pts:
                 namb += 1
@@ -495,6 +506,7 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--camera", choices=["d435", "gemini"], default="d435")
+    ap.add_argument("--demo", action="store_true", help="Gemini only: restricted 50 cm view, UDP 9874")
     ap.add_argument("--no-udp", action="store_true", help="diagnostics only, no sockets")
     ap.add_argument("--show", action="store_true", help="window: left infrared image with the candidates (10 Hz)")
     ap.add_argument("--box", type=Path, default=None,
@@ -508,11 +520,13 @@ def main() -> None:
         if a.volume != "bounce" or a.box:
             ap.error("Gemini supports bounce only. Use tools/gemini.py learn instead of --box.")
         if a.replay:
-            replay_gemini(a.replay)
+            replay_gemini(a.replay, demo=a.demo)
             return
         a.box_src = "logs/gemini/ball.json"
-        live(a, gc.read(gc.DATA / "calibration.json"), gc.read(gc.DATA / "ball.json"))
+        live(a, gc.read(gc.calibration_path(a.demo)), gc.read(gc.DATA / "ball.json"))
         return
+    if a.demo:
+        ap.error("--demo requires --camera gemini")
     if a.laser is not None:
         ap.error("--laser requires --camera gemini")
     if not CAL.exists():

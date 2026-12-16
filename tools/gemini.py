@@ -69,8 +69,10 @@ def check(cam, seconds, show, stream=None):
 
 
 def record(cam, args):
-    cal, appearance = gc.read(gc.DATA / "calibration.json"), gc.read(gc.DATA / "ball.json")
+    demo = getattr(args, "demo", False)
+    cal, appearance = gc.read(gc.calibration_path(demo)), gc.read(gc.DATA / "ball.json")
     gc.validate(cal, appearance, cam.profile)
+    gc.check_view(cal, demo=demo)
     dest = session_dir()
     print(f"录制目录 {dest}，预计 {cam.fps * np.prod(cam.shape) * args.seconds * 2 / 1e6:.0f} MB")
     input("无球、手离开画面，回车拍空场 ")
@@ -80,7 +82,7 @@ def record(cam, args):
         frames = check(cam, args.seconds, args.show, stream)
     gc.write(dest / "record.json", dict(profile=cam.profile, calibration=cal, appearance=appearance,
                                         frames=frames, clock=cam.domain))
-    print(f"离线检查：python tools/ball_stream.py --camera gemini --replay {dest}")
+    print(f"离线检查：python tools/ball_stream.py --camera gemini {'--demo ' if demo else ''}--replay {dest}")
 
 
 def learn(cam, gray=None, save=True, *, diff_threshold=gc.IR_DIFF_THRESHOLD, save_frames=False):
@@ -195,16 +197,19 @@ def collect(cam, args):
     return session
 
 
-def calibrate(session):
+def calibrate(session, *, demo=False):
     cal = gc.solve(session)
-    gc.check_view(cal)
+    gc.check_view(cal, demo=demo)
     gc.validate(cal, gc.read(gc.DATA / "ball.json"), cal["profile"])
-    gc.write(gc.DATA / "calibration.json", cal)
+    path = gc.calibration_path(demo)
+    gc.write(path, cal)
+    if demo:
+        print("展示区域双目覆盖通过，使用原始点号", cal["point_ids"], "排除", cal["excluded"])
     print(f"通过，留一验证中位数 {np.median(cal['loo_mm']):.2f} mm，最大 {max(cal['loo_mm']):.2f} mm，"
-          f"已写入 {gc.DATA / 'calibration.json'}")
+          f"已写入 {path}")
 
 
-def status():
+def status(demo=False):
     """Check saved files only, without loading a camera or motor SDK."""
     from importlib.metadata import PackageNotFoundError, version
 
@@ -232,12 +237,16 @@ def status():
     print(f"认球 {args.width}×{args.height}@{args.fps}，曝光 {args.exposure}，增益 {args.gain}，激光 {args.laser}")
     print("左右眼灰度和半径", ball["boxes"])
     print("空场差分阈值", gc.saved_diff_threshold(ball))
-    if not (gc.DATA / "calibration.json").is_file():
+    if demo:
+        print("展示模式，拍心前后左右各 12 cm，球心高度 -5 到 +50 cm。")
+    if not gc.calibration_path(demo).is_file():
+        if demo:
+            raise ValueError("未找到 calibration_demo.json，请先用 calibrate --demo --from-saved 复算。")
         print("未找到外参。请按 docs/gemini_336l.md 选择实测坐标或只读关节角标定。")
         return
-    cal = gc.read(gc.DATA / "calibration.json")
+    cal = gc.read(gc.calibration_path(demo))
     gc.validate(cal, ball, profile)
-    gc.check_view(cal)
+    gc.check_view(cal, demo=demo)
     if cal.get("reference") and not (gc.DATA / cal["reference"]).is_file():
         raise ValueError("缺少相机位姿核验参考图，请检查标定目录。")
     print(f"外参文件复算通过，共 {len(cal['points'])} 点。实机使用前请在已知点复核。")
@@ -246,10 +255,13 @@ def status():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status", help="inspect saved ball, paddle level and extrinsics without opening any device")
+    demo_help = "Gemini short demo only: separate calibration, ±12 cm horizontally, -5 to +50 cm vertically"
+    sub.add_parser("status", help="inspect files without hardware").add_argument("--demo", action="store_true", help=demo_help)
     for name in ("check", "learn", "calibrate", "record"):
         p = sub.add_parser(name)
         add_camera_args(p)
+        if name in ("calibrate", "record"):
+            p.add_argument("--demo", action="store_true", help=demo_help)
         if name in ("check", "record"):
             p.add_argument("--seconds", type=float, default=5 if name == "check" else 3)
             p.add_argument("--show", action="store_true")
@@ -264,16 +276,26 @@ def main():
             mode = p.add_mutually_exclusive_group()
             mode.add_argument("--from-saved", type=Path, help="solve saved points.json without hardware")
             mode.add_argument("--read-joints", action="store_true", help="read-only six-axis CAN, manually supported poses")
+            p.add_argument("--exclude", type=int, nargs="+", default=[], metavar="N",
+                           help="reviewed original point numbers (1-based), only with --demo --from-saved")
             p.add_argument("--face-layer-mm", type=float, default=0., help="extra layer on the printed paddle (FK only)")
     a = parser.parse_args()
     if a.command == "status":
-        status()
+        status(a.demo)
         return
     if hasattr(a, "seconds") and not 0 < a.seconds < float("inf"):
         parser.error("invalid --seconds")
-    if a.command == "calibrate" and a.from_saved:
-        calibrate(gc.read(a.from_saved))
-        return
+    if a.command == "calibrate":
+        if a.exclude and not a.demo:
+            parser.error("--exclude requires --demo --from-saved")
+        if a.demo and not a.from_saved:
+            parser.error("--demo requires --from-saved points.json")
+        if a.from_saved:
+            session = gc.read(a.from_saved)
+            if a.demo:
+                session = gc.demo_samples(session, a.exclude)
+            calibrate(session, demo=a.demo)
+            return
     if a.command == "learn":
         gc.checked_diff_threshold(a.diff_threshold)
         if a.gray is not None and not 0 <= a.gray[0] < a.gray[1] <= 255:

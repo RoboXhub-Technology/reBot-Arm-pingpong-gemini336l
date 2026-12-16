@@ -252,6 +252,149 @@ class TestCalibration(unittest.TestCase):
                 self.assertEqual(good, target.read_bytes())
 
 
+class TestGeminiDemo(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.enter_patches()
+        self.ball = gc.learn(PROFILE, EMPTY, image())
+        gc.write(gc.DATA / "ball.json", self.ball)
+        gc.write(gc.LEVEL, {"level_offset_deg": [0.]*6})
+        (self.data / "ref.png").write_bytes(b"test")
+        self.session = dict(samples(), boxes=self.ball["boxes"], reference="ref.png", level_deg=[0.]*6)
+        # A camera that covers the demo, but not +70 cm.
+        for row in self.session["points"]:
+            row["camera_m"][1] -= .085
+        self.cal = gc.solve(gc.demo_samples(self.session, []))
+
+    def enter_patches(self):
+        for key, path in (("DATA", self.data), ("LEVEL", self.data / "level.json")):
+            replacement = patch.object(gc, key, path)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def test_explicit_saved_review_no_io_or_overwrite(self):
+        from deploy_bounce import load_demo
+
+        self.session["points"][2]["camera_m"][0] += .15
+        path = self.data / "points.json"
+        gc.write(path, self.session)
+        gc.write(gc.calibration_path(), {"full": True})
+        argv = ["gemini.py", "calibrate", "--from-saved", str(path), "--demo"]
+        with patch.object(gemini, "Gemini", side_effect=AssertionError), \
+                patch.object(read_joints, "joint_reader", side_effect=AssertionError):
+            with patch.object(sys, "argv", argv + ["--exclude", "3"]):
+                gemini.main()
+            cal = load_demo()
+            self.assertEqual(cal["excluded"], [3])
+            self.assertEqual(cal["point_ids"][:3], [1, 2, 4])
+            self.assertEqual(len(cal["points"]), 17)
+            self.assertEqual(gc.read(path), self.session)
+            self.assertEqual(gc.read(gc.calibration_path()), {"full": True})
+            saved = gc.calibration_path(True).read_bytes()
+            for reject in ([], ["0"], ["19"], ["3", "3"], list(map(str, range(1, 9)))):
+                with patch.object(sys, "argv", argv + (["--exclude", *reject] if reject else [])), \
+                        self.assertRaises(ValueError):
+                    gemini.main()
+            self.assertEqual(gc.calibration_path(True).read_bytes(), saved)
+            with patch.object(sys, "argv", ["gemini.py", "calibrate", "--demo"]), self.assertRaises(SystemExit):
+                gemini.main()
+            with patch.object(sys, "argv", argv[:-1]+["--exclude", "3"]), self.assertRaises(SystemExit):
+                gemini.main()
+        gc.write(gc.LEVEL, {"level_offset_deg": [1.]*6})
+        with self.assertRaisesRegex(ValueError, "leveling"):
+            load_demo()
+
+    def test_volume_is_explicit_and_checks_more_than_centre(self):
+        full = gc.solve(self.session)
+        with self.assertRaisesRegex(ValueError, "70 cm"):
+            gc.check_view(full)
+        for cal, flag in ((full, True), (self.cal, False)):
+            with self.assertRaises(ValueError):
+                bs.gemini_locator(cal, self.ball, PROFILE, demo=flag)
+        # Centre line fits at +50 cm, but the near, upper corners do not.
+        with self.assertRaisesRegex(ValueError, "越界"):
+            gc.check_view(dict(self.cal, t_cam_from_base=[-.44, .51, .76]), demo=True)
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        loc.set_empty(*EMPTY)
+        self.assertEqual(len(loc.locate(*image())[0]), 1)
+        self.assertEqual(len(loc.locate(*image((185, 295)))[0]), 2)
+        for offset in ((0, 0, .51), (0, 0, -.051), (.125, 0, .2), (0, -.13, .2)):
+            self.assertFalse(loc.inside(loc.c0 + offset))
+        self.assertTrue(loc.inside(loc.c0 + [.11, .11, .49]))
+        self.assertEqual(len(loc._corners()), 8)
+        self.assertEqual(len(loc.locate(*image((90,)))[0]), 0)
+        with self.assertRaisesRegex(ValueError, "参考图"):
+            (self.data / "ref.png").unlink()
+            bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+
+    def test_demo_udp_is_separate(self):
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        udp = Mock()
+        udp.recvfrom.side_effect = BlockingIOError()
+        cam = Mock(B=.095)
+        cam.grab.side_effect = [(0., 0, *EMPTY), (4., 1, *image()),
+                                (4., 2, *image((185, 295))), (4., 3, *image((90,))), KeyboardInterrupt]
+        a = NS(camera="gemini", no_udp=False, volume="bounce", show=False, box_src="mock")
+        with patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1.] + [4.] * 50), perf_counter=lambda: 0.)), \
+                patch.object(bs.threading, "Thread"), patch.object(bs.cv2, "imread", return_value=EMPTY[0]), \
+                patch("cam_motion.camera_motion", return_value={"ok": False}):
+            bs.run_stream(a, cam, loc, np.asarray(PROFILE["K"]), self.cal, udp, Mock(is_set=lambda: False))
+        udp.sendto.assert_called_once()
+        self.assertEqual(udp.sendto.call_args.args[1], ("127.0.0.1", 9874))
+
+    def test_demo_controller_cli_without_hardware(self):
+        from deploy_bounce import parse_args
+
+        args = ["--backend", "real", "--policy", "test.npz"]
+        normal = parse_args(args)
+        self.assertEqual((normal.mode, normal.episodes, normal.max_s, normal.udp_port), ("run", 5, 30, 9870))
+        demo = parse_args(args + ["--demo"])
+        self.assertEqual((demo.mode, demo.episodes, demo.max_s, demo.udp_port), ("shadow", 1, 5, 9874))
+        self.assertTrue(demo.no_wrist)
+        for bad in (["--yes"], ["--no-blacklist"], ["--mode", "relay"], ["--sim-truth-ball"],
+                    ["--max-joint-speed", "6.1"], ["--zero-tol", ".16"], ["--max-s", "6"], ["--episodes", "2"]):
+            with self.assertRaises(SystemExit):
+                parse_args(args + ["--demo"] + bad)
+
+    def test_demo_replay_requires_explicit_mode(self):
+        d = self.data
+        gc.write(d / "record.json", dict(calibration=self.cal, appearance=self.ball, profile=PROFILE,
+                                         frames=[[1., 1, 0., 0], [2., 2, 0., 0]]))
+        np.save(d / "empty.npy", EMPTY)
+        np.array([image(), image((90,))]).tofile(d / "pairs.y8")
+        with self.assertRaises(ValueError):
+            bs.replay_gemini(d)
+        self.assertEqual(bs.replay_gemini(d, demo=True), (1, 0))
+
+    def test_controller_stops_before_policy_if_lost_or_outside(self):
+        from deploy_bounce import Bouncer, HOME, Model
+
+        model = Model()
+        home, _ = model.paddle(HOME)
+        for lost, reason in ((True, "ball lost"), (False, "outside demo")):
+            arm = Mock(_target=HOME.copy())
+            a = NS(demo=True, ekf_restitution=.82, ekf_gravity=9.81, meas_sigma_mm=4.)
+            cal = dict(yaw_deg=0., t=[0., 0., 0.], level_offset_deg=[0.]*6)
+            policy = Mock(side_effect=AssertionError)
+            obj = Bouncer(arm, Mock(), lambda: 10., policy, model, cal, a)
+            obj.state_q = lambda: (HOME, np.zeros(6))
+
+            def sense(now, pad, q):
+                obj.recent = [now]*4
+                obj.last_meas = now - (.11 if obj.phase == "run" and lost else .01)
+                height = .51 if obj.phase == "run" and not lost else .18
+                return home + [0., 0., height], np.array([0., 0., -.6])
+
+            obj.sense = sense
+            result = obj.episode(2., False, 1.)
+            self.assertIn(reason, result["reason"])
+            policy.assert_not_called()
+            for call in arm.command.call_args_list:
+                np.testing.assert_allclose(call.args[0], HOME)
+
+
 class TestStereo(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

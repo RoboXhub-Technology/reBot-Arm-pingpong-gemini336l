@@ -16,6 +16,33 @@ python tools/gemini.py learn --laser on --exposure 1000 --gain 64 --gray 20 128
 
 先确认采集稳定，再执行认球。随后按第 3 节调平、第 4 节标定、第 5 节检查定位。随时可用 `python tools/gemini.py status` 检查本地认球、调平和外参文件，无需连接任何设备。旧版 `ball.json` 中激光状态为 `null` 时请重新认球。旧外参也需要在明确激光状态后重新采集。
 
+## 复用已采集点做短时颠球展示
+
+当相机、底座、球拍、关节零位、光照和认球参数都没变，已有原始采点且只能覆盖较低的高度时，可以使用 `--demo`。展示区域相对于准备位的**固定拍心**，前后、左右各 12 cm，球心高度 −5 到 +50 cm。程序检查左右眼是否覆盖整个区域的八个角，另加 20 mm 球半径和 10 mm 余量。普通模式保持原有的 +70 cm 视野检查。两种模式使用同一个已训练策略，目标约 20 cm。展示区域只限制观测和策略运行范围，无法保证实际球高。
+
+### 离线复算，不连接设备
+
+保留原始采点目录、`reference_left.png`、本次认球的 `ball.json` 和调平偏移。将 SESSION 替换为已核对的采点目录名。只在已逐点检查原始图和误差后，才可在复算命令末尾追加 `--exclude` 和要排除的原始点号（从 1 开始，以空格分隔）。不同采集批次的编号不可混用。
+
+```bash
+python tools/gemini.py calibrate --demo --from-saved logs/gemini/SESSION/points.json
+python tools/gemini.py status --demo
+```
+
+不自动剔除点，保留原始数据。仍需至少 12 个分散的有效点，留一误差中位数小于 5 mm、最大值小于 10 mm。通过后才写入 `logs/gemini/calibration_demo.json`，其中 `point_ids` 和 `excluded` 分别记录保留和排除的原始编号。不会覆盖正式标定 `calibration.json`。每次复算都要检查本次输出，失败时不要沿用先前的文件。
+
+### 仿真与现场验证
+
+```bash
+python real/deploy_bounce.py --backend mujoco --demo --policy deploy/policies/bounce_v10_it7996.npz --drop-height 0.15 0.20 --sim-ray-noise-mm 4 --episodes 3 --max-s 5 --yes
+python tools/gemini.py check --laser on --exposure 1000 --gain 64 --seconds 60
+python tools/ball_stream.py --camera gemini --demo --no-udp --show
+```
+
+仿真读取展示外参并模拟相机可见范围、噪声和时延。真实成像、遮挡、反光和通信还要在现场验证。上方 `check` 示例使用默认曝光和增益，实际应与 `status --demo` 一致。相机测试应稳定 90 fps 且无丢帧。预览时先保持 3 秒空场，确认空场无误检，再在准备位拍心附近检查已知位置和自由落球的轨迹。注意手动采点的姿态、折叠位和准备位不同，落在展示区域外的球不会显示。用 Ctrl+C 退出。录像与回放也要分别在 `gemini.py record` 和 `ball_stream.py --camera gemini --replay 目录` 时加 `--demo`。
+
+通过后，依照第 5 节的安全流程启动展示用相机进程。运行 `python tools/ball_stream.py --camera gemini --demo`，首 3 秒保持空场，Ctrl+C 停止。展示数据只发到本机 UDP 9874。控制端也需要 `--demo`，它自动使用底座坐标、关闭腕部相机，真机默认影子模式。启动真机前确认折叠零位、CAN 独占、全程清空运动范围并手握急停。影子模式也会使能电机，确认后展开、保持准备位并在退出时回折。取下固定物，按现场提示从拍心上方 15–20 cm 释放自由球，确保身体和手远离运动区域。仅在亲自确认影子模式的识球、击球和高度结果正确后，才可显式切换到 `--mode run`。每次真机展示只接一颗落球，最长 5 秒。球心估计越界或超过 100 ms 没有有效测量时结束本轮并回到准备位。若出现异常，立即停止并检查。
+
 ## 1. 安装和离线自检
 
 在项目根目录执行。建议给相机新建独立环境，你原来的机械臂环境可以保持不变，两个进程通过本机 UDP 通信。
