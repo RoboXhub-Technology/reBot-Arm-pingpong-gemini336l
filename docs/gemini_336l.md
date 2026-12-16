@@ -22,7 +22,7 @@ python tools/gemini.py learn --laser on --exposure 1000 --gain 64 --gray 20 128
 
 ### 离线复算，不连接设备
 
-保留原始采点目录、`reference_left.png`、本次认球的 `ball.json` 和调平偏移。将 SESSION 替换为已核对的采点目录名。只在已逐点检查原始图和误差后，才可在复算命令末尾追加 `--exclude` 和要排除的原始点号（从 1 开始，以空格分隔）。不同采集批次的编号不可混用。
+保留原始采点目录内的 `points.json`、`reference_left.png`、各点的双目原图（`01.png` 等），以及本次认球的 `ball.json` 和调平偏移。将 SESSION 替换为已核对的采点目录名。只在已逐点检查原始图和误差后，才可在复算命令末尾追加 `--exclude` 和要排除的原始点号（从 1 开始，以空格分隔）。不同采集批次的编号不可混用。
 
 ```bash
 python tools/gemini.py calibrate --demo --from-saved logs/gemini/SESSION/points.json
@@ -36,10 +36,14 @@ python tools/gemini.py status --demo
 ```bash
 python real/deploy_bounce.py --backend mujoco --demo --policy deploy/policies/bounce_v10_it7996.npz --drop-height 0.15 0.20 --sim-ray-noise-mm 4 --episodes 3 --max-s 5 --yes
 python tools/gemini.py check --laser on --exposure 1000 --gain 64 --seconds 60
-python tools/ball_stream.py --camera gemini --demo --no-udp --show
+python tools/ball_stream.py --camera gemini --demo --no-udp --show --save-pose
 ```
 
 仿真读取展示外参并模拟相机可见范围、噪声和时延。真实成像、遮挡、反光和通信还要在现场验证。上方 `check` 示例使用默认曝光和增益，实际应与 `status --demo` 一致。相机测试应稳定 90 fps 且无丢帧。预览时先保持 3 秒空场，确认空场无误检，再在准备位拍心附近检查已知位置和自由落球的轨迹。注意手动采点的姿态、折叠位和准备位不同，落在展示区域外的球不会显示。用 Ctrl+C 退出。录像与回放也要分别在 `gemini.py record` 和 `ball_stream.py --camera gemini --replay 目录` 时加 `--demo`。
+
+展示模式启动时请保持机械臂折叠、拍面空置，人和手离开画面，等终端显示“展示机位核验通过”再放球。手扶采点时，第一张图里的人影和机械臂容易干扰背景匹配。程序按 `point_ids` 读取同批有效采点图，每个图块至少有 3 张图的位移一致才参与双目位姿估计。还需要至少 10 个一致图块，其中至少 3 个分散的近景图块。偏差取准备位拍心上方 15 cm 处的估计三维偏移，与相机本体的平移量不同。达到 5 mm 或证据不足都会停止，不更新外参。后续仍每 5 秒对照启动空场检查移动。
+
+`--save-pose` 只用于展示模式的实时 `--no-udp` 诊断。完成位姿估计后，会把本次双目空场图 `empty.png` 和报告 `pose.json` 保存在 `logs/gemini/pose_*/`，报告中 `passed` 表示启动核验是否通过。若失败，先检查固定、遮挡和原始采点目录，保留这两个文件排查。请勿用当前空场覆盖原始参考图。若确认相机或底座移动，需要重新标定。启动核验不能替代已知位置复核和动态落球验证。
 
 通过后，依照第 5 节的安全流程启动展示用相机进程。运行 `python tools/ball_stream.py --camera gemini --demo`，首 3 秒保持空场，Ctrl+C 停止。展示数据只发到本机 UDP 9874。控制端也需要 `--demo`，它自动使用底座坐标、关闭腕部相机，真机默认影子模式。启动真机前确认折叠零位、CAN 独占、全程清空运动范围并手握急停。影子模式也会使能电机，确认后展开、保持准备位并在退出时回折。取下固定物，按现场提示从拍心上方 15–20 cm 释放自由球，确保身体和手远离运动区域。仅在亲自确认影子模式的识球、击球和高度结果正确后，才可显式切换到 `--mode run`。每次真机展示只接一颗落球，最长 5 秒。球心估计越界或超过 100 ms 没有有效测量时结束本轮并回到准备位。若出现异常，立即停止并检查。
 

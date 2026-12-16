@@ -38,6 +38,36 @@ def demo_samples(samples, exclude):
                 points=[rows[i-1] for i in keep])
 
 
+def demo_references(cal):
+    """Original left images of the accepted poses, indexed before exclusion."""
+    from hashlib import sha256
+
+    import cv2
+
+    folder = (DATA / cal["reference"]).parent
+    source = folder / "points.json"
+    if not source.is_file():
+        raise ValueError(f"缺少原始采点文件 {source}，请保留完整采点目录。")
+    saved = demo_samples(read(source), cal["excluded"])
+    for key in ("profile", "reference", "points", "point_ids"):
+        if saved[key] != cal[key]:
+            raise ValueError(f"展示标定与原始采点不符 ({key})，请核对采点目录。")
+    h, w = cal["profile"]["height"], cal["profile"]["width"]
+    refs, seen = [], set()
+    for number in saved["point_ids"]:
+        path = folder / f"{number:02d}.png"
+        pair = cv2.imread(str(path), cv2.IMREAD_UNCHANGED) if path.is_file() else None
+        if pair is None or pair.shape != (h, 2 * w) or pair.dtype != np.uint8:
+            raise ValueError(f"缺少或损坏的双目采点图 {path}，请恢复原图。")
+        left = pair[:, :w].copy()
+        digest = sha256(left).digest()
+        if digest in seen:
+            raise ValueError(f"采点左图重复 {path}，请检查原图。")
+        seen.add(digest)
+        refs.append(left)
+    return refs
+
+
 def read(path):
     if not path.is_file():
         raise ValueError(f"Missing {path}. Run tools/gemini.py learn and calibrate first.")

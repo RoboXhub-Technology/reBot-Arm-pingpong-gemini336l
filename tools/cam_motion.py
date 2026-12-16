@@ -18,6 +18,7 @@ The corrected extrinsics (base -> camera now) follow from the calibrated ones: c
 from __future__ import annotations
 
 import sys
+from collections import defaultdict
 
 import cv2
 import numpy as np
@@ -152,11 +153,53 @@ def camera_motion(K, B, ref_left, now_left, now_right, thr=1.5, min_inliers=10, 
     """Motion of the camera since the reference image. -> dict(ok, R, t (p_ref = R p_now + t), deg, mm, inliers,
     tiles, rms_px, reason)."""
     sh = tile_shifts(ref_left, now_left)
+    return _motion_from_shifts(K, B, sh, now_left, now_right, thr, min_inliers, min_frac)
+
+
+def consensus_shifts(references, now_left):
+    """Keep one correspondence per tile, supported by multiple calibration poses.
+
+    The person holding the arm and the paddle can both move between poses.
+    Vote in pixel space, before PnP, without preferring zero or a small motion.
+    """
+    votes = defaultdict(list)
+    for ref in references:
+        for u, v, du, dv, _ in tile_shifts(ref, now_left):
+            votes[u, v].append((du, dv))
+    shifts = []
+    for (u, v), vectors in votes.items():
+        if len(vectors) < 3:
+            continue
+        xy = np.asarray(vectors)
+        neighbours = np.linalg.norm(xy[:, None] - xy[None, :], axis=2) < 0.8
+        support = neighbours.sum(axis=1)
+        best = neighbours[support.argmax()]
+        # Do not resolve a tie between two disjoint motions by file order.
+        if best.sum() < 3 or np.any((support == best.sum()) & ~neighbours[:, best].any(axis=1)):
+            continue
+        du, dv = np.median(xy[best], axis=0)
+        shifts.append((u, v, du, dv, int(best.sum())))
+    return shifts
+
+
+def calibration_motion(K, B, references, now_left, now_right, home_depth):
+    """Gemini startup check against the original hand-supported calibration images."""
+    shifts = consensus_shifts(references, now_left)
+    result = _motion_from_shifts(K, B, shifts, now_left, now_right, 1.5, 10, 0.4,
+                                 near_depth=2 * home_depth)
+    result.update(references=len(references), consensus=len(shifts))
+    return result
+
+
+def _motion_from_shifts(K, B, sh, now_left, now_right, thr, min_inliers, min_frac, near_depth=None):
+    H, W = now_left.shape[:2]
+    # Leave room for subpixel shifts in the top and bottom grid rows.
+    half = (106, 80) if near_depth is None else (min(106, W // 5), min(72, 3 * H // 20))
     fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
     obj, img = [], []
     for u, v, du, dv, _ in sh:
         uc, vc = u + du, v + dv  # where the tile's content is now
-        disp = tile_disparity(now_left, now_right, uc, vc)
+        disp = tile_disparity(now_left, now_right, uc, vc, half=half)
         if disp is None:
             continue
         Z = fx * B / disp
@@ -181,6 +224,17 @@ def camera_motion(K, B, ref_left, now_left, now_right, thr=1.5, min_inliers=10, 
     R = cv2.Rodrigues(rv)[0]
     res.update(R=R, t=tv.ravel(), deg=float(np.degrees(np.linalg.norm(rv))), mm=float(1000 * np.linalg.norm(tv)),
                inliers=int(inl.sum()), rms_px=float(np.sqrt(np.mean(err[inl] ** 2))) if inl.any() else None)
+    if near_depth is not None:
+        # A row of ceiling lights plus one spurious foreground tile can fit
+        # with tiny reprojection error yet imply a large translation at the arm.
+        near = img[inl & (obj[:, 2] <= near_depth)]
+        res["near"] = len(near)
+        if len(near) < 3 or np.max(np.ptp(near, axis=0) / [W, H]) < 0.125:
+            res["reason"] = f"insufficient distributed near-field matches ({len(near)})"
+            return res
+        if np.any(np.ptp(img[inl], axis=0) / [W, H] < 0.25):
+            res["reason"] = "matches too concentrated in the image"
+            return res
     if inl.sum() < min_inliers or inl.sum() < min_frac * len(obj):
         res["reason"] = f"tiles disagree ({int(inl.sum())} of {len(obj)} agree)"
         return res

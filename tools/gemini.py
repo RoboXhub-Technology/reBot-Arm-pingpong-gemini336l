@@ -249,6 +249,8 @@ def status(demo=False):
     gc.check_view(cal, demo=demo)
     if cal.get("reference") and not (gc.DATA / cal["reference"]).is_file():
         raise ValueError("缺少相机位姿核验参考图，请检查标定目录。")
+    if demo:
+        print(f"机位核验所需的 {len(gc.demo_references(cal))} 张原始采点图已找到。")
     print(f"外参文件复算通过，共 {len(cal['points'])} 点。实机使用前请在已知点复核。")
 
 

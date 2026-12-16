@@ -315,10 +315,43 @@ def live(a, cal: dict, box: dict) -> None:
         run_stream(a, cam, loc, Kir, cal, out, stop)
 
 
+def check_demo_pose(loc, K, baseline, cal, *, save=False):
+    """Verify before starting detection or sending any measurement. Never rebase the extrinsics."""
+    from cam_motion import calibration_motion, moved_pose
+
+    refs = gc.demo_references(cal)
+    print(f"正在用 {len(refs)} 张有效采点图核验展示机位……", flush=True)
+    depth = (loc.R_cal @ loc.c0 + loc.t_cal)[2]
+    r = calibration_motion(K, baseline, refs, loc.empty_L, loc.empty_R, depth)
+    change = None
+    if r["ok"]:
+        pose = moved_pose(loc.R_cal, loc.t_cal, r["R"], r["t"])
+        change = loc.pose_change_mm(*pose)
+        if not np.isfinite(change):
+            raise RuntimeError("展示机位偏差无效。")
+    if save:
+        dest = gc.DATA / f"pose_{time.time_ns()}"
+        dest.mkdir(parents=True, exist_ok=False)
+        if not cv2.imwrite(str(dest / "empty.png"), np.hstack((loc.empty_L, loc.empty_R))):
+            raise OSError(f"保存机位核验图失败 {dest}")
+        report = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in r.items()}
+        gc.write(dest / "pose.json", dict(report, change_mm=change, reference=cal["reference"],
+                                         point_ids=cal["point_ids"], passed=change is not None and change < 5.0))
+        print(f"机位诊断目录 {dest}")
+    print(f"机位核验：一致图块 {r['inliers']}/{r['tiles']}，其中近景 {r.get('near', 0)}。")
+    if change is None:
+        raise RuntimeError(f"背景不足以核验展示机位（{r['reason']}）。保持折叠空拍，人离开画面，检查遮挡和原图。")
+    print(f"拍心上方 15 cm 处估计偏差 {change:.2f} mm，旋转 {r['deg']:.3f}°，重投影 RMS {r['rms_px']:.2f} px。")
+    if change >= 5.0:
+        raise RuntimeError("展示机位偏差达到 5 mm，已停止。请检查相机和底座固定，确认移位后需重新标定。")
+    print("展示机位核验通过，沿用原标定。", flush=True)
+
+
 def run_stream(a, cam, loc, Kir, cal, out, stop):
     from cam_motion import camera_motion, moved_pose
 
     gemini = a.camera == "gemini"
+    demo = loc.volume == "demo"
     ref_ir = None
     if gemini and cal.get("reference"):
         path = gc.DATA / cal["reference"]
@@ -371,9 +404,13 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
         fr.append((L, R))
     take_empty(fr)
     fr.clear()
-    # has the D435i moved since the calibration? (a bump turns and shifts it; measured from the background)
-    pose, r = measure_motion(loc.empty_L, loc.empty_R)
-    if gemini:
+    # Startup uses the calibration images. Gemini's ongoing monitor uses the verified empty scene.
+    if not demo:
+        pose, r = measure_motion(loc.empty_L, loc.empty_R)
+    if demo:
+        check_demo_pose(loc, Kir, cam.B, cal, save=getattr(a, "save_pose", False))
+        ref_ir = loc.empty_L
+    elif gemini:
         if pose is None:
             print(f"背景不足以核验 Gemini 外参（{r.get('reason')}），请确认相机和底座未移动。")
         elif loc.pose_change_mm(*pose) >= 5.0:
@@ -429,7 +466,6 @@ def run_stream(a, cam, loc, Kir, cal, out, stop):
                 watch["pending"] = pose
 
     threading.Thread(target=watcher, daemon=True).start()
-    demo = loc.volume == "demo"
     deploy = (DEPLOY[0], bounce_demo.PORT) if demo else DEPLOY
     max_age = bounce_demo.MAX_AGE if demo else 0.15
     half, heights = (bounce_demo.HALF, bounce_demo.Z) if demo else (COLUMN_HALF, COLUMN_Z)
@@ -507,6 +543,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--camera", choices=["d435", "gemini"], default="d435")
     ap.add_argument("--demo", action="store_true", help="Gemini only: restricted 50 cm view, UDP 9874")
+    ap.add_argument("--save-pose", action="store_true", help="save startup empty.png and pose.json (--demo --no-udp)")
     ap.add_argument("--no-udp", action="store_true", help="diagnostics only, no sockets")
     ap.add_argument("--show", action="store_true", help="window: left infrared image with the candidates (10 Hz)")
     ap.add_argument("--box", type=Path, default=None,
@@ -516,6 +553,8 @@ def main() -> None:
     ap.add_argument("--volume", choices=["bounce", "return"], default="bounce",
                     help="return: the whole corridor from the player to the paddle (real/deploy_return.py)")
     a = ap.parse_args()
+    if a.save_pose and not (a.camera == "gemini" and a.demo and a.no_udp and not a.replay):
+        ap.error("--save-pose requires a live --camera gemini --demo --no-udp check")
     if a.camera == "gemini":
         if a.volume != "bounce" or a.box:
             ap.error("Gemini supports bounce only. Use tools/gemini.py learn instead of --box.")

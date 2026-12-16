@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import ball_stream as bs
+import cam_motion
 import gemini
 import gemini_calibration as gc
 import read_joints
@@ -339,10 +340,94 @@ class TestGeminiDemo(unittest.TestCase):
         a = NS(camera="gemini", no_udp=False, volume="bounce", show=False, box_src="mock")
         with patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1.] + [4.] * 50), perf_counter=lambda: 0.)), \
                 patch.object(bs.threading, "Thread"), patch.object(bs.cv2, "imread", return_value=EMPTY[0]), \
-                patch("cam_motion.camera_motion", return_value={"ok": False}):
+                patch.object(bs, "check_demo_pose") as check:
             bs.run_stream(a, cam, loc, np.asarray(PROFILE["K"]), self.cal, udp, Mock(is_set=lambda: False))
+        check.assert_called_once()
         udp.sendto.assert_called_once()
         self.assertEqual(udp.sendto.call_args.args[1], ("127.0.0.1", 9874))
+
+    def test_reference_set_uses_original_numbers(self):
+        cal = gc.solve(gc.demo_samples(self.session, [2, 6]))
+        gc.write(self.data / "points.json", self.session)
+        for i in cal["point_ids"]:
+            pair = np.hstack((np.full_like(EMPTY[0], i), EMPTY[1]))
+            self.assertTrue(cv2.imwrite(str(self.data / f"{i:02d}.png"), pair))
+        self.assertEqual([x[0, 0] for x in gc.demo_references(cal)], cal["point_ids"])
+        with self.assertRaisesRegex(ValueError, "point_ids"):
+            gc.demo_references(dict(cal, point_ids=cal["point_ids"][::-1]))
+        (self.data / "03.png").write_bytes((self.data / "01.png").read_bytes())
+        with self.assertRaisesRegex(ValueError, "重复"):
+            gc.demo_references(cal)
+        (self.data / "03.png").unlink()
+        with self.assertRaisesRegex(ValueError, "03.png"):
+            gc.demo_references(cal)
+        (self.data / "points.json").unlink()
+        with self.assertRaisesRegex(ValueError, "points.json"):
+            gc.demo_references(cal)
+
+    def test_consensus_counts_each_tile_once_and_rejects_ties(self):
+        shifts = [[(120, 80, dx, 0., 1.), (200, 80, dy, 0., 1.)]
+                  for dx, dy in zip([0., .1, 4., 4.1, 3.9, 4.2], [0., 0., 0., 5., 5., 5.])]
+        with patch.object(cam_motion, "tile_shifts", side_effect=shifts):
+            votes = cam_motion.consensus_shifts(range(len(shifts)), None)
+        self.assertEqual(len(votes), 1)
+        self.assertEqual(votes[0][-1], 4)
+        self.assertAlmostEqual(votes[0][2], 4.05)
+
+    def test_stereo_pose_validation_with_moving_foreground(self):
+        rng = np.random.default_rng(42)
+        left = rng.integers(10, 240, EMPTY[0].shape, dtype=np.uint8)
+        right = np.roll(left, -50, axis=1)  # a textured plane at 0.76 m
+        refs = [left.copy() for _ in range(5)]
+        for ref in refs:
+            ref[:, :140] = rng.integers(5, 230, (480, 140), dtype=np.uint8)
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        pose = loc.pose
+        args = loc, np.asarray(PROFILE["K"]), PROFILE["baseline_m"], self.cal
+        with patch.object(gc, "demo_references", return_value=refs):
+            loc.set_empty(left, right)
+            bs.check_demo_pose(*args, save=True)
+            dest, = self.data.glob("pose_*")
+            report = gc.read(dest / "pose.json")
+            self.assertIs(report["passed"], True)
+            self.assertLess(report["change_mm"], 1.)
+            np.testing.assert_array_equal(cv2.imread(str(dest / "empty.png"), 0), np.hstack((left, right)))
+            # A consistent five-pixel movement corresponds to 9.5 mm here.
+            loc.set_empty(np.roll(left, 5, axis=1), np.roll(right, 5, axis=1))
+            with self.assertRaisesRegex(RuntimeError, "5 mm"):
+                bs.check_demo_pose(*args)
+            # Even perfect agreement on a distant wall is not sufficient.
+            loc.set_empty(left, np.roll(left, -8, axis=1))
+            with self.assertRaisesRegex(RuntimeError, "near-field"):
+                bs.check_demo_pose(*args)
+        self.assertIs(loc.pose, pose)
+
+    def test_demo_pose_failure_before_streaming(self):
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        cam = Mock(B=.095)
+        cam.grab.return_value = (0., 0, *EMPTY)
+        a = NS(camera="gemini", no_udp=False, volume="bounce", show=False, box_src="mock")
+        for ok, message in [(False, "不足"), (True, "5 mm")]:
+            result = dict(ok=ok, reason="unverified", R=np.eye(3), t=np.zeros(3), tiles=12,
+                          inliers=12, near=5, deg=0., rms_px=.1)
+            udp = Mock()
+            with patch.object(bs, "time", NS(time=Mock(side_effect=[0., 1., 4.]))), \
+                    patch.object(bs.cv2, "imread", return_value=EMPTY[0]), \
+                    patch.object(gc, "demo_references", return_value=[EMPTY[0]]*3), \
+                    patch.object(cam_motion, "calibration_motion", return_value=result), \
+                    patch.object(loc, "pose_change_mm", return_value=5.), \
+                    patch.object(bs.threading, "Thread") as thread, self.assertRaisesRegex(RuntimeError, message):
+                bs.run_stream(a, cam, loc, np.asarray(PROFILE["K"]), self.cal, udp, Mock())
+            udp.sendto.assert_not_called()
+            thread.assert_not_called()
+
+    def test_saving_pose_only_in_live_diagnostics(self):
+        argv = ["ball_stream.py", "--camera", "gemini", "--demo", "--save-pose"]
+        for extra in ([], ["--no-udp", "--replay", "test"]):
+            with patch.object(sys, "argv", argv+extra), patch.object(bs, "live") as live, \
+                    self.assertRaises(SystemExit):
+                bs.main()
+            live.assert_not_called()
 
     def test_demo_controller_cli_without_hardware(self):
         from deploy_bounce import parse_args
