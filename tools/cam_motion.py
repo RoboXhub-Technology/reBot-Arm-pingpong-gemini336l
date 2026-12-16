@@ -156,7 +156,7 @@ def camera_motion(K, B, ref_left, now_left, now_right, thr=1.5, min_inliers=10, 
     return _motion_from_shifts(K, B, sh, now_left, now_right, thr, min_inliers, min_frac)
 
 
-def consensus_shifts(references, now_left):
+def consensus_shifts(references, now_left, *, tiles=(6, 8)):
     """Keep one correspondence per tile, supported by multiple calibration poses.
 
     The person holding the arm and the paddle can both move between poses.
@@ -164,7 +164,7 @@ def consensus_shifts(references, now_left):
     """
     votes = defaultdict(list)
     for ref in references:
-        for u, v, du, dv, _ in tile_shifts(ref, now_left):
+        for u, v, du, dv, _ in tile_shifts(ref, now_left, tiles=tiles):
             votes[u, v].append((du, dv))
     shifts = []
     for (u, v), vectors in votes.items():
@@ -182,12 +182,12 @@ def consensus_shifts(references, now_left):
     return shifts
 
 
-def calibration_motion(K, B, references, now_left, now_right, home_depth):
+def calibration_motion(K, B, references, now_left, now_right, home_depth, *, tiles=(6, 8)):
     """Gemini startup check against the original hand-supported calibration images."""
-    shifts = consensus_shifts(references, now_left)
+    shifts = consensus_shifts(references, now_left, tiles=tiles)
     result = _motion_from_shifts(K, B, shifts, now_left, now_right, 1.5, 10, 0.4,
                                  near_depth=2 * home_depth)
-    result.update(references=len(references), consensus=len(shifts))
+    result.update(references=len(references), consensus=len(shifts), grid=tiles)
     return result
 
 
@@ -224,20 +224,24 @@ def _motion_from_shifts(K, B, sh, now_left, now_right, thr, min_inliers, min_fra
     R = cv2.Rodrigues(rv)[0]
     res.update(R=R, t=tv.ravel(), deg=float(np.degrees(np.linalg.norm(rv))), mm=float(1000 * np.linalg.norm(tv)),
                inliers=int(inl.sum()), rms_px=float(np.sqrt(np.mean(err[inl] ** 2))) if inl.any() else None)
+    if inl.sum() < min_inliers or inl.sum() < min_frac * len(obj):
+        res["reason"] = f"tiles disagree ({int(inl.sum())} of {len(obj)} agree)"
+        return res
     if near_depth is not None:
         # A row of ceiling lights plus one spurious foreground tile can fit
         # with tiny reprojection error yet imply a large translation at the arm.
         near = img[inl & (obj[:, 2] <= near_depth)]
         res["near"] = len(near)
-        if len(near) < 3 or np.max(np.ptp(near, axis=0) / [W, H]) < 0.125:
-            res["reason"] = f"insufficient distributed near-field matches ({len(near)})"
-            return res
         if np.any(np.ptp(img[inl], axis=0) / [W, H] < 0.25):
             res["reason"] = "matches too concentrated in the image"
             return res
-    if inl.sum() < min_inliers or inl.sum() < min_frac * len(obj):
-        res["reason"] = f"tiles disagree ({int(inl.sum())} of {len(obj)} agree)"
-        return res
+        spread = len(near) >= 2 and np.max(np.ptp(near, axis=0) / [W, H]) >= 0.125
+        if len(near) < 3 or not spread:
+            res["reason"] = f"insufficient distributed near-field matches ({len(near)})"
+            # Only the count is marginal. These two matches can veto a second
+            # estimate but must never contribute to its independent inlier count.
+            res["retry_grid"] = bool(len(near) == 2 and spread)
+            return res
     res["ok"] = True
     return res
 

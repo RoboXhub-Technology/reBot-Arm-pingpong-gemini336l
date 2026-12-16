@@ -402,6 +402,49 @@ class TestGeminiDemo(unittest.TestCase):
                 bs.check_demo_pose(*args)
         self.assertIs(loc.pose, pose)
 
+    def test_two_spread_near_tiles_trigger_one_independent_grid(self):
+        rng = np.random.default_rng(42)
+        left = rng.integers(10, 240, EMPTY[0].shape, dtype=np.uint8)
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        loc.set_empty(left, left)
+        args = loc, np.asarray(PROFILE["K"]), PROFILE["baseline_m"], self.cal
+
+        def disparity(l, r, u, v, half):
+            # A foreground patch covers two column centres on 6x8, three on 6x9.
+            return 50. if 230 < u < 400 and v > 380 else 8.
+
+        with patch.object(gc, "demo_references", return_value=[left]*3), \
+                patch.object(cam_motion, "tile_disparity", disparity):
+            bs.check_demo_pose(*args, save=True)
+        report = gc.read(next(self.data.glob("pose_*/pose.json")))
+        self.assertEqual((report["first_grid"]["grid"], report["first_grid"]["near"]), ([6, 8], 2))
+        self.assertEqual((report["grid"], report["near"]), ([6, 9], 3))
+        self.assertLess(report["grid_delta_mm"], .1)
+        self.assertTrue(report["passed"])
+
+    def test_second_grid_cannot_clear_a_shift_or_pool_weak_matches(self):
+        loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
+        loc.set_empty(*EMPTY)
+        args = loc, np.asarray(PROFILE["K"]), PROFILE["baseline_m"], self.cal
+
+        def estimate(mm, near):
+            return dict(ok=near >= 3, retry_grid=near == 2, grid=(6, 8), inliers=12, tiles=12,
+                        near=near, reason="insufficient near matches" if near < 3 else "",
+                        R=np.eye(3), t=np.array([mm / 1000., 0., 0.]), rms_px=.2, deg=0.)
+
+        for first, second, calls in (
+                (estimate(0., 2), estimate(0., 2), 2),    # 2 + 2 never qualifies
+                (estimate(1., 2), estimate(-1.5, 4), 2),  # small norms but disagree in direction
+                (estimate(4.5, 2), estimate(5.5, 4), 2),  # second estimate exceeds limit
+                (estimate(6., 2), estimate(0., 4), 1),    # even a marginal warning blocks retry
+                (estimate(6., 4), estimate(0., 4), 1),    # no retry for measured movement
+                (estimate(0., 1), estimate(0., 4), 1)):   # too little depth
+            with self.subTest(first=first, second=second), patch.object(gc, "demo_references", return_value=[EMPTY[0]]*3), \
+                    patch.object(cam_motion, "calibration_motion", side_effect=[first, second]) as fit:
+                with self.assertRaises(RuntimeError):
+                    bs.check_demo_pose(*args)
+                self.assertEqual(fit.call_count, calls)
+
     def test_demo_pose_failure_before_streaming(self):
         loc = bs.gemini_locator(self.cal, self.ball, PROFILE, demo=True)
         cam = Mock(B=.095)

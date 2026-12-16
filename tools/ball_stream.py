@@ -52,6 +52,8 @@ import gemini_calibration as gc  # noqa: E402
 CAL = ROOT / "logs" / "calib" / "cams_to_base.json"
 DEPLOY = ("127.0.0.1", 9870)
 CMD_PORT = 9871
+DEMO_POSE_LIMIT_MM = 5.0
+DEMO_GRID_AGREEMENT_MM = 2.0
 
 
 def newest_box():
@@ -127,9 +129,9 @@ class IrBallLocator:
 
         self.pose = (R, t, -R.T @ t, roi(uvL), roi(uvR))
 
-    def pose_change_mm(self, R, t):
-        """How far a point 15 cm above the paddle moves (camera coordinates) between the current pose and (R, t)."""
-        Rc, tc = self.pose[0], self.pose[1]
+    def pose_change_mm(self, R, t, *, reference=None):
+        """Displacement of the point 15 cm above the paddle relative to a reference or the current pose."""
+        Rc, tc = self.pose[:2] if reference is None else reference
         p = self.c0 + np.array([0.0, 0.0, 0.15])
         return float(1000 * np.linalg.norm((Rc @ p + tc) - (R @ p + t)))
 
@@ -323,12 +325,34 @@ def check_demo_pose(loc, K, baseline, cal, *, save=False):
     print(f"正在用 {len(refs)} 张有效采点图核验展示机位……", flush=True)
     depth = (loc.R_cal @ loc.c0 + loc.t_cal)[2]
     r = calibration_motion(K, baseline, refs, loc.empty_L, loc.empty_R, depth)
+    # A hand or the folded arm can straddle a window boundary. Resample the
+    # same frame once with narrower windows. Never pool votes across grids.
+    first_pose = None
+    if not r["ok"] and r.get("retry_grid"):
+        first_pose = moved_pose(loc.R_cal, loc.t_cal, r["R"], r["t"])
+        first_mm = loc.pose_change_mm(*first_pose)
+        if not np.isfinite(first_mm) or first_mm >= DEMO_POSE_LIMIT_MM:
+            r["reason"] = "两块近景不足以确认机位，初估偏差无效或达到 5 mm"
+        else:
+            print("6×8 网格仅有 2 个分散近景图块，使用同一帧和原始采点图独立核验 6×9 网格。", flush=True)
+            first = {k: r[k] for k in ("grid", "tiles", "inliers", "near", "reason")}
+            r = calibration_motion(K, baseline, refs, loc.empty_L, loc.empty_R, depth, tiles=(6, 9))
+            r["first_grid"] = dict(first, estimate_mm=first_mm)
     change = None
     if r["ok"]:
         pose = moved_pose(loc.R_cal, loc.t_cal, r["R"], r["t"])
         change = loc.pose_change_mm(*pose)
         if not np.isfinite(change):
             raise RuntimeError("展示机位偏差无效。")
+        if first_pose is not None:
+            delta = loc.pose_change_mm(*pose, reference=first_pose)
+            if not np.isfinite(delta):
+                raise RuntimeError("两组机位估计差值无效。")
+            r["grid_delta_mm"] = delta
+            print(f"两组网格在拍心上方 15 cm 处的估计相差 {delta:.2f} mm。")
+            if delta >= DEMO_GRID_AGREEMENT_MM and change < DEMO_POSE_LIMIT_MM:
+                r.update(ok=False, reason="两组网格估计相差达到 2 mm")
+                change = None
     if save:
         dest = gc.DATA / f"pose_{time.time_ns()}"
         dest.mkdir(parents=True, exist_ok=False)
@@ -336,13 +360,14 @@ def check_demo_pose(loc, K, baseline, cal, *, save=False):
             raise OSError(f"保存机位核验图失败 {dest}")
         report = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in r.items()}
         gc.write(dest / "pose.json", dict(report, change_mm=change, reference=cal["reference"],
-                                         point_ids=cal["point_ids"], passed=change is not None and change < 5.0))
+                                         point_ids=cal["point_ids"],
+                                         passed=change is not None and change < DEMO_POSE_LIMIT_MM))
         print(f"机位诊断目录 {dest}")
     print(f"机位核验：一致图块 {r['inliers']}/{r['tiles']}，其中近景 {r.get('near', 0)}。")
     if change is None:
         raise RuntimeError(f"背景不足以核验展示机位（{r['reason']}）。保持折叠空拍，人离开画面，检查遮挡和原图。")
     print(f"拍心上方 15 cm 处估计偏差 {change:.2f} mm，旋转 {r['deg']:.3f}°，重投影 RMS {r['rms_px']:.2f} px。")
-    if change >= 5.0:
+    if change >= DEMO_POSE_LIMIT_MM:
         raise RuntimeError("展示机位偏差达到 5 mm，已停止。请检查相机和底座固定，确认移位后需重新标定。")
     print("展示机位核验通过，沿用原标定。", flush=True)
 
