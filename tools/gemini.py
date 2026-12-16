@@ -83,10 +83,10 @@ def record(cam, args):
     print(f"离线检查：python tools/ball_stream.py --camera gemini --replay {dest}")
 
 
-def learn(cam, gray=None, save=True):
+def learn(cam, gray=None, save=True, *, diff_threshold=gc.IR_DIFF_THRESHOLD, save_frames=False):
     dest = session_dir()
     images = []
-    print("原图目录", dest)
+    print("原图目录", dest, "空场差分阈值", diff_threshold)
     for step, prompt in (("empty", "保留支撑物，移开球和手"), ("ball", "只放一颗静止球，保持背景不变，手离开画面")):
         input(prompt + "，回车采集 ")
         frames = fresh(cam)
@@ -94,7 +94,12 @@ def learn(cam, gray=None, save=True):
         if not cv2.imwrite(str(dest / (step + ".png")), np.hstack(pair)):
             raise OSError(f"无法保存现场图像 {dest}")
         images.append(pair)
-    result = gc.learn(cam.profile, *images, gray=gray, pairs=frames)
+    if save_frames:
+        # Preserve the individual ball pairs for stability diagnostics, even if learning fails.
+        np.savez_compressed(dest / "ball_frames.npz", pairs=np.asarray(frames))
+        gc.write(dest / "learn.json", dict(profile=cam.profile, gray=gray, diff_threshold=diff_threshold))
+        print(f"已保存 {len(frames)} 对有球原始帧和采集配置")
+    result = gc.learn(cam.profile, *images, gray=gray, pairs=frames, diff_threshold=diff_threshold)
     if not save:
         print("试采通过，未更新 ball.json。")
         return
@@ -142,7 +147,7 @@ def collect(cam, args):
     gc.validate_appearance(ball, cam.profile)
     camera = stereo(cam.profile)
     finders = [GrayFinder(**box) for box in ball["boxes"]]
-    session = dict(profile=cam.profile, boxes=ball["boxes"], points=[])
+    session = dict(profile=cam.profile, boxes=ball["boxes"], diff_threshold=gc.saved_diff_threshold(ball), points=[])
     print("使用已保存的左右眼灰度和半径", ball["boxes"])
     reader_context, chain = nullcontext(), None
     prompt = "输入实测球心在机械臂底座系的 x y z（mm）"
@@ -226,6 +231,7 @@ def status():
     gc.validate_appearance(ball, profile)
     print(f"认球 {args.width}×{args.height}@{args.fps}，曝光 {args.exposure}，增益 {args.gain}，激光 {args.laser}")
     print("左右眼灰度和半径", ball["boxes"])
+    print("空场差分阈值", gc.saved_diff_threshold(ball))
     if not (gc.DATA / "calibration.json").is_file():
         print("未找到外参。请按 docs/gemini_336l.md 选择实测坐标或只读关节角标定。")
         return
@@ -250,6 +256,9 @@ def main():
         if name == "learn":
             p.add_argument("--gray", type=int, nargs=2, metavar=("LO", "HI"),
                            help="shared Y8 window, e.g. --gray 20 128 (default: tune each eye automatically)")
+            p.add_argument("--diff-threshold", type=int, default=gc.IR_DIFF_THRESHOLD, metavar="N",
+                           help="absolute Y8 change from the empty scene must exceed N (1..254, default: 15)")
+            p.add_argument("--save-frames", action="store_true", help="keep the 11 ball pairs for offline diagnostics")
             p.add_argument("--dry-run", action="store_true", help="test and save images without replacing ball.json")
         if name == "calibrate":
             mode = p.add_mutually_exclusive_group()
@@ -265,8 +274,10 @@ def main():
     if a.command == "calibrate" and a.from_saved:
         calibrate(gc.read(a.from_saved))
         return
-    if a.command == "learn" and a.gray is not None and not 0 <= a.gray[0] < a.gray[1] <= 255:
-        parser.error("灰度范围应满足 0 <= LO < HI <= 255")
+    if a.command == "learn":
+        gc.checked_diff_threshold(a.diff_threshold)
+        if a.gray is not None and not 0 <= a.gray[0] < a.gray[1] <= 255:
+            parser.error("灰度范围应满足 0 <= LO < HI <= 255")
     if a.command in ("calibrate", "record"):
         camera_settings(a, gc.read(gc.DATA / "ball.json")["profile"])
     with closing(Gemini(a)) as cam:
@@ -274,7 +285,7 @@ def main():
             print("K =", cam.matrix)
             check(cam, a.seconds, a.show)
         elif a.command == "learn":
-            learn(cam, a.gray, save=not a.dry_run)
+            learn(cam, a.gray, save=not a.dry_run, diff_threshold=a.diff_threshold, save_frames=a.save_frames)
         elif a.command == "calibrate":
             calibrate(collect(cam, a))
         else:

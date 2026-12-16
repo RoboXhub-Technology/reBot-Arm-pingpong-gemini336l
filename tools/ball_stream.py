@@ -75,6 +75,7 @@ class IrBallLocator:
     def __init__(self, cal: dict, box: dict, fx: float, fy: float, cx: float, cy: float, B: float, shape=(480, 848),
                  volume: str = "bounce", right_box=None, camera=None):
         self.camera = camera
+        self.diff_threshold = gc.saved_diff_threshold(cal) if camera is not None else None
         ir = cal if camera else cal["d435"]["ir1"]
         self.R_cal, self.t_cal = np.array(ir["R_cam_from_base"]), np.array(ir["t_cam_from_base"])
         self.fx, self.fy, self.cx, self.cy, self.B = fx, fy, cx, cy, B
@@ -137,7 +138,7 @@ class IrBallLocator:
             return []
         m = finder.mask(crop)
         if empty is not None:
-            m &= changed(crop, empty[y0:y1, x0:x1])
+            m &= changed(crop, empty[y0:y1, x0:x1], thr=self.diff_threshold)
         return [(c["u"] + x0, c["v"] + y0, c["rs"])
                 for c in finder.candidates(m, ellipse_center=self.camera is not None)]
 

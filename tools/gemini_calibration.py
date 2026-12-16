@@ -10,7 +10,7 @@ from drop_analysis import COLUMN_Z
 from rebot_lab import spec
 from rebot_lab.perception.orbbec import check_profile, match, stereo
 from rebot_lab.urdf_fk import UrdfChain
-from two_camera_capture import GrayFinder, changed, locate_ball, reference
+from two_camera_capture import IR_DIFF_THRESHOLD, GrayFinder, changed, locate_ball, reference
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "logs" / "gemini"
@@ -52,27 +52,41 @@ def ball_center(chain, q, offsets_deg, layer_mm):
     return pose[:3, 3] + (0.020 + layer_mm / 1000.) * pose[:3, 2]
 
 
-def candidates(finder, image, empty=None):
+def checked_diff_threshold(value):
+    """Y8 uses an absolute difference strictly greater than this integer."""
+    if type(value) is not int or not 1 <= value <= 254:
+        raise ValueError("--diff-threshold 必须为 1 到 254 的整数")
+    return value
+
+
+def saved_diff_threshold(data):
+    # Earlier ball files, calibrations and recordings always used 15.
+    return checked_diff_threshold(data.get("diff_threshold", IR_DIFF_THRESHOLD))
+
+
+def candidates(finder, image, empty=None, *, diff_threshold=IR_DIFF_THRESHOLD):
     mask = finder.mask(image)
     if empty is not None:
-        mask &= changed(image, empty)
+        mask &= changed(image, empty, thr=diff_threshold)
     return [(b["u"], b["v"], b["rs"]) for b in finder.candidates(mask, ellipse_center=True)]
 
 
-def fit_ball(camera, empty, ball, gray=None):
+def fit_ball(camera, empty, ball, gray=None, *, diff_threshold=IR_DIFF_THRESHOLD):
     """The difference supplies the reference centres. Calibration must also work without it."""
+    checked_diff_threshold(diff_threshold)
     if gray is not None and not 0 <= gray[0] < gray[1] <= 255:
         raise ValueError("灰度范围应满足 0 <= LO < HI <= 255")
     finders, refs = [], []
     for side, bg, im in zip(("left", "right"), empty, ball):
         if gray is None:
-            info, finder = reference(side, bg, im, "orange", (3., 40.))  # IR ignores colour
+            info, finder = reference(side, bg, im, "orange", (3., 40.), ir_diff_threshold=diff_threshold)
             if not info or "box" not in info:
                 raise ValueError(f"{side}: no usable gray window. Check lighting or specify --gray LO HI.")
         else:
-            info = locate_ball(bg, im)
+            info = locate_ball(bg, im, ir_diff_threshold=diff_threshold)
         if not info or not 3 <= info["r"] <= 40:
-            raise ValueError(f"{side}: cannot isolate the ball. Check contrast, lighting and empty scene.")
+            raise ValueError(f"{side}: cannot isolate the ball. 空场差分 > {diff_threshold} 未找到合适的圆形球体。"
+                             "检查两张原图、对比度和支撑物。此步在 --gray 筛选之前，可用 --diff-threshold 试采。")
         refs.append(np.array([info["u"], info["v"]]))
         if gray is not None:
             lo, hi = gray
@@ -86,7 +100,8 @@ def fit_ball(camera, empty, ball, gray=None):
         finders.append(finder)
 
     def hits(pair, background=(None, None)):
-        left, right = [candidates(f, im, bg) for f, im, bg in zip(finders, pair, background)]
+        left, right = [candidates(f, im, bg, diff_threshold=diff_threshold)
+                       for f, im, bg in zip(finders, pair, background)]
         return [(l, r, pc) for l in left for r in right for pc, *_ in match(camera, [l], [r])]
 
     results = hits(empty), hits(ball), hits(ball, empty)
@@ -106,16 +121,17 @@ def fit_ball(camera, empty, ball, gray=None):
     return finders, diff
 
 
-def learn(profile, empty, ball, gray=None, pairs=None):
+def learn(profile, empty, ball, gray=None, pairs=None, *, diff_threshold=IR_DIFF_THRESHOLD):
     camera = stereo(profile)
-    finders, xyz = fit_ball(camera, empty, ball, gray)
+    finders, xyz = fit_ball(camera, empty, ball, gray, diff_threshold=diff_threshold)
     if pairs is not None:
         center = measure(camera, finders, pairs)
         delta = np.linalg.norm(center - xyz) * 1000
         print(f"{len(pairs)} 对原始帧通过静止球检查，多帧中心与差分球心相差 {delta:.2f} mm。")
         if delta > 4:
             raise ValueError("多帧位置与差分样本不一致，请检查球是否静止、是否有其他亮块。")
-    return dict(profile=profile, boxes=[f.box() for f in finders], sample_camera_m=xyz.tolist())
+    return dict(profile=profile, boxes=[f.box() for f in finders], sample_camera_m=xyz.tolist(),
+                diff_threshold=diff_threshold)
 
 
 def measure(camera, finders, pairs):
@@ -170,6 +186,7 @@ def solve(samples):
 
 def validate_appearance(appearance, profile):
     check_profile(appearance["profile"], profile)
+    saved_diff_threshold(appearance)
     if len(appearance["boxes"]) != 2:
         raise ValueError("Need separate left and right ball parameters")
     for box in appearance["boxes"]:
@@ -184,6 +201,8 @@ def validate(cal, appearance, profile, live=True):
     validate_appearance(appearance, profile)
     if "boxes" in cal and cal["boxes"] != appearance["boxes"]:
         raise ValueError("Ball parameters changed since sampling. Recalibrate Gemini with the current ball.json.")
+    if saved_diff_threshold(cal) != saved_diff_threshold(appearance):
+        raise ValueError("Gemini diff threshold changed since sampling. Recalibrate with the current ball.json.")
     if live and "level_deg" in cal and (not LEVEL.is_file() or not np.allclose(cal["level_deg"], level_deg(), atol=1e-5)):
         raise ValueError("Joint leveling changed since FK calibration. Recalibrate Gemini.")
     fit = solve(cal)

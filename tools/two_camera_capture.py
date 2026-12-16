@@ -42,6 +42,7 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+IR_DIFF_THRESHOLD = 15
 DEFAULT_BOX = {"orange": (-12, 18, 100, 80), "cyan": (78, 108, 70, 45)}  # h_lo, h_hi, s_min, v_min (OpenCV H 0-180)
 
 
@@ -145,7 +146,7 @@ def changed(img, empty, thr=None):
     d = cv2.absdiff(img, empty)
     if d.ndim == 3:
         d = d.max(axis=2)
-    m = (d > (thr or (30 if img.ndim == 3 else 15))).astype(np.uint8) * 255
+    m = (d > (thr or (30 if img.ndim == 3 else IR_DIFF_THRESHOLD))).astype(np.uint8) * 255
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     return cv2.dilate(m, np.ones((7, 7), np.uint8))
 
@@ -168,7 +169,7 @@ def find_both(fin: BallFinder, empty, img):
     return b, bc
 
 
-def locate_ball(empty, img):
+def locate_ball(empty, img, *, ir_diff_threshold=IR_DIFF_THRESHOLD):
     """The ball put on the paddle = the roundest changed blob between the two images. Returns its centre, radius
     and a mask of its inner pixels (edges removed: they mix with the background), or None."""
     d = cv2.absdiff(img, empty)
@@ -178,7 +179,7 @@ def locate_ball(empty, img):
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         m &= ((hsv[..., 1] > 50).astype(np.uint8) * 255)  # the ball is coloured; its shadow on the paddle is not
     else:
-        m = (d > 15).astype(np.uint8) * 255
+        m = (d > ir_diff_threshold).astype(np.uint8) * 255
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     best = None
@@ -421,7 +422,7 @@ class Cams:
         self.cap.release()
 
 
-def reference(cam_name: str, empty, img, color: str, r_range):
+def reference(cam_name: str, empty, img, color: str, r_range, *, ir_diff_threshold=IR_DIFF_THRESHOLD):
     """Find the ball (difference to the empty image), tune the colour box (infrared: grey-level window) on its own
     pixels and test it on the empty scene."""
     gray = img is not None and img.ndim == 2
@@ -433,7 +434,7 @@ def reference(cam_name: str, empty, img, color: str, r_range):
 
     if empty is None or img is None:
         return None, default()
-    loc = locate_ball(empty, img)
+    loc = locate_ball(empty, img, ir_diff_threshold=ir_diff_threshold)
     if loc is None:
         print(f"  [{cam_name}] 没找到球（两张图之间没有圆形的变化：球在画面里吗？手离开了吗？）→ 用默认{what}范围")
         return {"found": False}, default()

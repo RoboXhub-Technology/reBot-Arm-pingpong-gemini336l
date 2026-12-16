@@ -45,7 +45,64 @@ def image(centers=(240,)):
     return images
 
 
+def dim_ball_scene():
+    empty = np.full_like(EMPTY, 4)
+    ball = empty.copy()
+    for im, u in zip(ball, (320, 270)):
+        cv2.circle(im, (u, 240), 10, 19, -1)
+    return empty, ball
+
+
 class TestCalibration(unittest.TestCase):
+    def test_dim_ball_threshold_and_stream(self):
+        # A Y8 change of exactly 15 cannot be recovered by lowering --gray alone.
+        empty, ball = dim_ball_scene()
+        with self.assertRaisesRegex(ValueError, "cannot isolate"):
+            gc.learn(PROFILE, empty, ball, gray=(18, 200))
+        for gray in (None, (18, 200)):
+            appearance = gc.learn(PROFILE, empty, ball, gray=gray, pairs=[ball]*11, diff_threshold=10)
+            self.assertEqual(appearance["diff_threshold"], 10)
+            np.testing.assert_allclose(appearance["sample_camera_m"], [0, 0, .76], atol=1e-6)
+        # The independent raw-pair gate must still reject fewer than 9 of 11 matches.
+        with self.assertRaisesRegex(ValueError, "Unique ball"):
+            gc.learn(PROFILE, empty, ball, gray=(18, 200), pairs=[ball]*8 + [empty]*3, diff_threshold=10)
+        cal = gc.solve(dict(samples(), diff_threshold=10, boxes=appearance["boxes"]))
+        loc = bs.gemini_locator(cal, appearance, PROFILE)
+        loc.set_empty(*empty)
+        self.assertEqual(len(loc.locate(*ball)[0]), 1)
+        self.assertEqual(len(loc.locate(*empty)[0]), 0)
+        with self.assertRaisesRegex(ValueError, "threshold changed"):
+            bs.gemini_locator(cal, dict(appearance, diff_threshold=11), PROFILE)
+        # Old files without a threshold retain the original value of 15.
+        del cal["diff_threshold"], appearance["diff_threshold"]
+        old = bs.gemini_locator(cal, appearance, PROFILE)
+        old.set_empty(*empty)
+        self.assertEqual(old.locate(*ball)[0], [])
+
+    def test_diff_threshold_and_raw_frames_cli(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gc, "DATA", Path(tmp)), \
+                patch("builtins.input", return_value=""), patch.object(gemini, "Gemini") as camera:
+            camera.return_value.profile = PROFILE
+            for value in ("0", "255", "-1"):
+                with patch.object(sys, "argv", ["gemini.py", "learn", "--diff-threshold", value]), \
+                        self.assertRaisesRegex(ValueError, "diff-threshold"):
+                    gemini.main()
+            camera.assert_not_called()
+            target = gc.DATA / "ball.json"
+            gc.write(target, {"previous": True})
+            args = ["gemini.py", "learn", "--gray", "18", "200", "--diff-threshold", "10",
+                    "--save-frames", "--dry-run"]
+            empty, ball = dim_ball_scene()
+            frames = [ball] * 8 + [empty] * 3
+            with patch.object(sys, "argv", args), patch.object(gemini.time, "strftime", return_value="test"), \
+                    patch.object(gemini, "fresh", side_effect=[[empty]*11, frames]), \
+                    self.assertRaisesRegex(ValueError, "Unique ball"):
+                gemini.main()
+            self.assertEqual(gc.read(target), {"previous": True})
+            self.assertEqual(gc.read(gc.DATA / "test" / "learn.json")["diff_threshold"], 10)
+            with np.load(gc.DATA / "test" / "ball_frames.npz", allow_pickle=False) as raw:
+                np.testing.assert_array_equal(raw["pairs"], frames)
+
     def test_gray_window_and_ambiguity(self):
         # A static distractor in one eye can outrank the ball without a stereo match.
         empty = np.full_like(EMPTY, 5)
