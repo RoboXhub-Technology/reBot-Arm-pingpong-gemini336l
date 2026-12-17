@@ -6,6 +6,8 @@ result.json
 
 # 第三方仓库：按 README 自己 clone
 external/
+.venv-gemini/
+*.ko
 
 # Python
 __pycache__/

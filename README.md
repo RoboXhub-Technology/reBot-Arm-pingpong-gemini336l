@@ -3,11 +3,21 @@
   <a href="./README_zh.md"><img alt="简体中文" src="https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-8c959f?style=for-the-badge"/></a>
 </p>
 
-# reBot Ping-Pong
+# reBot ball bouncing on Jetson with one Gemini 336L
 
-Ball balancing, bouncing and (work in progress) a lob rally on a Seeed reBot Arm B601-RS, with a 3D-printed paddle, one RealSense D435i and policies trained in Isaac Lab.
+This adaptation of [Yakamoz-27 / rebot-b601-pingpong](https://github.com/Yakamoz-27/rebot-b601-pingpong.git) uses a Jetson AGX Orin and the two IR streams from a single Orbbec Gemini 336L to track a white ball. The Seeed reBot Arm B601-RS uses the original printed paddle and trained bounce policy.
 
-For **bounce with one Orbbec Gemini 336L**, see the [Jetson setup and calibration guide (Chinese)](docs/gemini_336l.md). This alternative camera path has been tested offline. Hardware validation is pending.
+**[Step-by-step build and deployment guide (Chinese)](docs/reproduction_guide_zh.md)** · [Camera and calibration reference (Chinese)](docs/gemini_336l.md) · [Bilibili demo](https://www.bilibili.com/video/BV1cumdzhEyR/) · [4-second silent clip](docs/media/gemini-bounce.mp4)
+
+[Download the illustrated Word guide (Chinese)](docs/gemini_feishu.docx) or [build a local HTML page for Feishu](docs/gemini_336l.md#飞书导入与复制).
+
+[![White ball above the paddle with the camera and Jetson on the right](docs/images/gemini/bounce.jpg)](https://www.bilibili.com/video/BV1cumdzhEyR/)
+
+**Hardware results.** One active run reached its 2 s limit with 6 detected hits and 5 apex samples averaging 21.1 ± 2.9 cm. Another log spans 4.94 s between the first and last policy records and yields 14 detected hits. [Compare the two height traces](docs/images/gemini/height.png). These are individual runs on this setup.
+
+Start with simulation, leveling, calibration, camera-only checks and shadow mode before active control. Verify the folded pose, exclusive CAN access and a clear path including the return. Keep a hand on the emergency stop. **Only bouncing was tested with the Gemini.** The original RealSense D435i instructions below cover balancing, bouncing and an experimental rally. For the 336L, follow the repository, camera and deployment commands in the linked guide.
+
+## Original project overview
 
 <p align="center">
   <picture><img src="docs/images/banner.png" alt="reBot Ping-Pong" width="100%"/></picture>

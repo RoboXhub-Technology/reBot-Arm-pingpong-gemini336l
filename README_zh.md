@@ -3,11 +3,21 @@
   <a href="./README_zh.md"><img alt="简体中文" src="https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-1f6feb?style=for-the-badge"/></a>
 </p>
 
-# reBot 乒乓球
+# 用 Jetson 和 Gemini 336L 复现 reBot 机械臂颠球
 
-在 Seeed reBot Arm B601-RS 上做的三个乒乓球小任务：板球平衡、颠球、对打（还在调）。硬件只多了一个 3D 打印球拍和一台 RealSense D435i，策略在 Isaac Lab 里训练。
+本仓库复现自 [Yakamoz-27 / rebot-b601-pingpong](https://github.com/Yakamoz-27/rebot-b601-pingpong.git)。沿用原版打印球拍和已训练的颠球策略，在 Jetson AGX Orin 上用一台 Orbbec Gemini 336L 的左右红外图跟踪白球，控制 Seeed reBot Arm B601-RS。
 
-**只有一台 Orbbec Gemini 336L，想复现颠球？** 请按 [Jetson 单机双目红外适配指南](docs/gemini_336l.md)安装、认球和标定。此路径已做离线测试，待实机验收。
+**[从零复现教程](docs/reproduction_guide_zh.md)** · [相机与标定命令速查](docs/gemini_336l.md) · [B 站实拍演示](https://www.bilibili.com/video/BV1cumdzhEyR/) · [4 秒静音片段](docs/media/gemini-bounce.mp4)
+
+**飞书排版**　[下载内嵌图片的 Word 导入版](docs/gemini_feishu.docx)或[生成离线复制页](docs/gemini_336l.md#飞书导入与复制)。[配图提示词](docs/gemini_illustrations_zh.md)单独存放。
+
+[![白球在圆拍上方，右侧为 Gemini 支架与 Jetson 主机](docs/images/gemini/bounce.jpg)](https://www.bilibili.com/video/BV1cumdzhEyR/)
+
+**真机记录**　2 秒单球主动测试计到 6 次击球，5 个顶点平均高度为 21.1 ± 2.9 cm，按时结束。另一轮主动控制的首尾记录相隔 4.94 秒，按同一规则复算得到 14 次击球。[查看两轮高度曲线](docs/images/gemini/height.png)。这两轮仅代表该台设备的实测表现。
+
+第一次部署请按教程依次完成仿真、调平、标定、只开相机验证、影子测试和主动短测。真机动作前确认折叠位、CAN 独占、全程无障碍并手握急停。**Gemini 路线只验证了颠球。** 下文保留原作者的 RealSense D435i 项目说明，包括平衡、颠球与对打探索。使用 336L 时请沿用上方教程中的仓库、相机和控制命令。
+
+## 原项目概览
 
 <p align="center">
   <picture><img src="docs/images/banner.png" alt="reBot Ping-Pong" width="100%"/></picture>

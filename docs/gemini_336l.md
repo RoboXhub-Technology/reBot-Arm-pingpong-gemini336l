@@ -1,20 +1,28 @@
 # 用一台 Orbbec Gemini 336L 复现颠球
 
-适用于 B601-RS、仓库原版打印球拍、直径 40 mm 的球和 Jetson Ubuntu ARM64。此路径使用同一台 336L 的左右红外流，不需要顶部 USB 相机、腕部相机、探针、RGB 或深度图。支持颠球，平衡和回球仍走原流程。已通过离线测试，尚需现场确认相机模式、视野、时延与定位精度。
+适用于 B601-RS、仓库原版打印球拍、直径 40 mm 的球和 Jetson Ubuntu ARM64。此路径使用同一台 336L 的左右红外流，不需要顶部 USB 相机、腕部相机、探针、RGB 或深度图。支持颠球，平衡和回球仍走原流程。在 Jetson AGX Orin 上已完成调平、22 点展示标定、影子测试和单球主动颠球。每套设备仍需独立验收。
+
+第一次搭建请先读[带实拍和实测数据的完整教程](reproduction_guide_zh.md)，也可先看[B 站演示](https://www.bilibili.com/video/BV1cumdzhEyR/)。本页是命令速查。教程使用展示模式，以下第 4、5 节还介绍了普通模式。两端的 `--demo` 参数必须一致。
 
 ## 已安装环境的快速更新
 
-在 Jetson 关闭 Viewer 及其他相机程序。下列步骤不访问 CAN，最后两步先后使用相机。
+先退出机械臂控制程序、Viewer 和其他相机程序。检查本地修改，尤其是六轴配置中的 CAN 通道。以下命令只检查文件和取图，不会使能电机。
 
 ```bash
 cd ~/ws/reBot-Arm-pingpong-gemini336l
+git status -sb
 git pull --ff-only
 source .venv-gemini/bin/activate
-python tools/gemini.py check --laser on --exposure 1000 --gain 64 --seconds 60
-python tools/gemini.py learn --laser on --exposure 1000 --gain 64 --gray 20 128
+python tools/gemini.py status --demo
 ```
 
-先确认采集稳定，再执行认球。随后按第 3 节调平、第 4 节标定、第 5 节检查定位。随时可用 `python tools/gemini.py status` 检查本地认球、调平和外参文件，无需连接任何设备。旧版 `ball.json` 中激光状态为 `null` 时请重新认球。旧外参也需要在明确激光状态后重新采集。
+核对当前参数，测试时按现场设置替换下方参数。
+
+```bash
+python tools/gemini.py check --laser on --exposure 1000 --gain 64 --seconds 60
+```
+
+已有有效认球和外参、现场条件不变时，更新代码后可直接复查机位和定位。首次配置或参数已变时，按第 3 节认球与调平、第 4 节采点，再复算展示外参。随时可用 `python tools/gemini.py status` 检查本地认球、调平和外参文件，无需连接任何设备。旧版 `ball.json` 中激光状态为 `null` 时请重新认球。旧外参也需要在明确激光状态后重新采集。
 
 ## 复用已采集点做短时颠球展示
 
@@ -39,7 +47,7 @@ python tools/gemini.py check --laser on --exposure 1000 --gain 64 --seconds 60
 python tools/ball_stream.py --camera gemini --demo --no-udp --show --save-pose
 ```
 
-仿真读取展示外参并模拟相机可见范围、噪声和时延。真实成像、遮挡、反光和通信还要在现场验证。上方 `check` 示例使用默认曝光和增益，实际应与 `status --demo` 一致。相机测试应稳定 90 fps 且无丢帧。预览时先保持 3 秒空场，确认空场无误检，再在准备位拍心附近检查已知位置和自由落球的轨迹。注意手动采点的姿态、折叠位和准备位不同，落在展示区域外的球不会显示。用 Ctrl+C 退出。录像与回放也要分别在 `gemini.py record` 和 `ball_stream.py --camera gemini --replay 目录` 时加 `--demo`。
+仿真读取展示外参并模拟相机可见范围、噪声和时延。真实成像、遮挡、反光和通信还要在现场验证。上方 `check` 示例使用实测曝光和增益，实际应与 `status --demo` 一致。相机测试应稳定 90 fps 且无丢帧。预览时先保持 3 秒空场，确认空场无误检，再在准备位拍心附近检查已知位置和自由落球的轨迹。注意手动采点的姿态、折叠位和准备位不同，落在展示区域外的球不会显示。用 Ctrl+C 退出。录像与回放也要分别在 `gemini.py record` 和 `ball_stream.py --camera gemini --replay 目录` 时加 `--demo`。
 
 展示模式启动时请保持机械臂折叠、拍面空置，人和手离开画面，等终端显示“展示机位核验通过”再放球。手扶采点时，第一张图里的人影和机械臂容易干扰背景匹配。程序按 `point_ids` 读取同批有效采点图，每个图块至少有 3 张图的位移一致才参与双目位姿估计。还需要至少 10 个一致图块，其中至少 3 个分散的近景图块。偏差取准备位拍心上方 15 cm 处的估计三维偏移，与相机本体的平移量不同。达到 5 mm 或证据不足都会停止，不更新外参。后续仍每 5 秒对照启动空场检查移动。
 
@@ -127,20 +135,16 @@ python tools/gemini.py check --laser on --seconds 60
 ### 3.1 白球灰度学习（只用相机）
 
 ```bash
-python tools/gemini.py learn --gray 20 128
+python tools/gemini.py learn --laser on --exposure 1000 --gain 64 --diff-threshold 10 --gray 12 200 --save-frames --dry-run
 ```
 
-将哑光支撑物放在预计颠球区域，尽量接近拍面高度。先保留支撑物拍无球画面，再放一颗静止白球，两次都移开手。认球时球可以在桌面支撑物上。不要遮住轮廓。左右眼使用同一 Y8 灰度区间，半径分别从差分图学习。省略 `--gray` 会逐眼自动选灰度区间。加 `--dry-run` 可试采，不替换认球参数。
+这里用最终机位的实测设置试采。灰度 20–128 是早期激光对照用的参数。将哑光支撑物放在预计颠球区域，尽量接近拍面高度。先保留支撑物拍无球画面，再放一颗静止白球，两次都移开手。认球时球可以在桌面支撑物上。不要遮住轮廓。左右眼使用同一 Y8 灰度区间，半径分别从差分图学习。省略 `--gray` 会逐眼自动选灰度区间。加 `--dry-run` 可试采，不替换认球参数。
 
-检查 `logs/gemini/<时间>/empty.png`、`ball.png` 和终端输出。双目匹配数应为 `0 1 1`（空场、有球原图、有球差分），且双目结果须命中两眼的差分球心。还会用 11 对原始帧执行与外参采点相同的静止球检查。通过后更新 `logs/gemini/ball.json`，旧文件备份在本次采集目录的 `ball.previous.json`。失败时旧文件保留，不能当作本次通过。若有误检，检查反光、阴影、遮挡和光照。
+检查 `logs/gemini/<时间>/empty.png`、`ball.png` 和终端输出。双目匹配数应为 `0 1 1`（空场、有球原图、有球差分），且双目结果须命中两眼的差分球心。还会用 11 对原始帧执行与外参采点相同的静止球检查。试采通过后，去掉 `--dry-run` 并从无球状态重新拍两次。正式采集通过后更新 `logs/gemini/ball.json`，旧文件备份在本次采集目录的 `ball.previous.json`。失败时旧文件保留，不能当作本次通过。若有误检，检查反光、阴影、遮挡和光照。
 
 #### 左右图有球却报 `cannot isolate the ball`
 
-程序先定位空场与有球图中发生变化的近圆形区域，再用 `--gray` 检查原图灰度。默认要求 Y8 像素的绝对变化大于 15。只改灰度范围不能修复第一步的失败。确认空场和有球图之间只改变了一颗球，且双目都能看到完整轮廓。对低对比度白球，可先试以下设置。
-
-```bash
-python tools/gemini.py learn --laser on --exposure 1000 --gain 64 --diff-threshold 10 --gray 18 200 --dry-run --save-frames
-```
+程序先定位空场与有球图中发生变化的近圆形区域，再用 `--gray` 检查原图灰度。默认要求 Y8 像素的绝对变化大于 15。只改灰度范围不能修复第一步的失败。确认空场和有球图之间只改变了一颗球，且双目都能看到完整轮廓。对低对比度白球，可用本节开头的命令先试 10。
 
 `--diff-threshold` 支持 1 到 254 的整数，降低它可能引入背景变化。核对输出的左右球心是否确实位于白球上，且 11 对原始帧通过静止球检查，再去掉 `--dry-run` 重新采集保存。若误检频繁，先改善球与背景的红外对比度。不要放宽稳定性或外参验收条件。
 
@@ -245,3 +249,16 @@ python tools/ball_stream.py --camera gemini --show
 - 改变相机或底座位置后重做学习和标定。程序会核对设备参数，并尝试用背景检测移位，无法识别所有场景变化。
 - 断电后检查调平。更换球拍、TCP 底座或重设关节零点后重新调平。使用 B 时如果调平值改变，须重做外参。
 - 原 D435i 入口仍为 `python tools/ball_stream.py`，其标定和录制文件与 Gemini 分开。
+
+## 飞书导入与复制
+
+要保留插图和表格，先下载[带图片的 DOCX](gemini_feishu.docx)，在飞书云文档中选择导入本地文件。命令使用等宽字体，导入后是否自动识别为飞书代码块取决于客户端。若要自己排版，推荐下面的离线复制页。
+
+在有 Python 3.10 或更新版本的电脑上，从仓库根目录执行以下两条命令。生成页面只需 Markdown 解析器，无需安装机械臂或相机 SDK。
+
+```bash
+python -m pip install markdown-it-py
+python tools_docs/export_gemini_html.py
+```
+
+用浏览器打开 `outputs/gemini-feishu.html`，点击“复制全文”或“复制本节”，在飞书空白段落粘贴。某些客户端会重排表格，此时选择“表格转段落”再复制。若图片被过滤，改用 DOCX 导入。单条命令建议回到浏览器点“复制代码”，核对参数后再执行。页面将图片嵌入当前文件，无需联网加载。
